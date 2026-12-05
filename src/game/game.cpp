@@ -27,6 +27,7 @@
 #include <mutex>
 #include <deque>
 #include <functional>
+#include <unordered_map>
 #include <intrin.h>
 
 #include "coop/attack_versions.h"
@@ -72,6 +73,7 @@ namespace game
         return ref ? ref->refID : 0;
     }
 
+    // app-culled (NiAVObject +0x30 bit 0): hides the shadow too, unlike alpha 0
     void SetCulled(TESObjectREFR* ref, bool culled)
     {
         NiNode* node = ref ? ref->GetNiNode() : nullptr;
@@ -80,6 +82,19 @@ namespace game
         auto& flags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(node) + 0x30);
         flags = culled ? (flags | 1u) : (flags & ~1u);
     }
+
+    bool IsWorldSpace(uint32_t space)
+    {
+        TESForm* f = space ? LookupForm(space) : nullptr;
+        return f && f->typeID == kFormType_TESWorldSpace;
+    }
+
+    uintptr_t FacingAddress(uint32_t refId)
+    {
+        TESObjectREFR* r = LookupRef(refId);
+        return r ? reinterpret_cast<uintptr_t>(&r->rotZ) : 0;
+    }
+
     bool GetPose(const TESObjectREFR* ref, coop::Pose& out)
     {
         if (!ref || !ref->parentCell)
@@ -143,6 +158,17 @@ namespace game
         int bits = StanceBits(ref);
         flags = static_cast<uint8_t>(bits) & coop::Pose::kKnownFlags;
         sitting = (bits >> 2) & 7;
+    }
+
+    void NpcStance(TESObjectREFR* ref, uint8_t& flags, int& furniture)
+    {
+        Stance(ref, flags, furniture);
+        if (!furniture && g_compiled && g_sleepState && IsActor(ref))
+            furniture = static_cast<int>(Number(g_sleepState, ref)) & 7;
+        coop::Pose me, it;
+        if (TESObjectREFR* used = furniture ? nullptr : CurrentSeat(ref); used && GetPose(ref, me) && GetPose(used, it) &&
+            me.space == it.space && std::hypot(me.x - it.x, me.y - it.y) < 80.0f)
+            furniture = 3;   // any other furniture (leaning, kneeling)
     }
 
     std::vector<uint32_t> PlayerGear()
@@ -262,6 +288,284 @@ namespace game
         }
 
     bool g_noRotateFlag = true;
+
+    namespace
+    {
+        std::map<uint32_t, std::pair<int, bool>> g_noTurnBases;
+        std::set<uint32_t> g_copyRefs;
+        bool g_ourWeaponCall = false;   // our own draw or put away (copies' own are refused)
+        // copies sit only where and when the host's NPC does
+        std::map<uint32_t, uint32_t> g_copySeat;   // copy -> the seat its host's NPC is in (none: not sitting)
+        std::map<uint32_t, std::pair<uint32_t, uint8_t>> g_copySpot;   // copy -> the seat and spot we last sat it in
+        std::set<uint32_t> g_heldSeated;
+        uint32_t g_standingCopy = 0;               // the copy we're getting up right now
+        uint32_t g_sitsRefused = 0, g_getUpsRefused = 0;
+        std::map<uint32_t, uint32_t> g_sitSteppedAt;   // copy -> when the game last ran its sit itself
+
+        // process sit states (SIT_SLEEP_STATE): 1-3 sitting down, 4 seated, 5 getting up; 6-10 the same for beds
+        uint8_t SitState(TESObjectREFR* actor)
+        {
+            auto* process = static_cast<Actor*>(actor)->baseProcess;
+            return process && process->processLevel <= 1 ? reinterpret_cast<uint8_t*>(process)[0x13D] : 0;
+        }
+
+        // sitting down and getting up are idle picks too
+        bool PicksOwnIdles(TESObjectREFR* actor)
+        {
+            if (!g_copyRefs.count(actor->refID))
+                return true;
+            uint8_t sit = SitState(actor);
+            return sit != 0 && sit != 4 && sit != 9;
+        }
+
+        // seated: its seat's loop
+        bool LoadsSeatLoop(TESObjectREFR* actor)
+        {
+            return !g_copyRefs.count(actor->refID) || SitState(actor) != 0;
+        }
+
+        // DetailedActorPathHandler::UpdateRotation (0x9E7D70, called from 0x9E0CCA and 0x9E17B5) turns an actor
+        // toward its path target every frame; a copy keeps the heading we give it
+        constexpr uintptr_t kPathUpdateRotation = 0x009E7D70;
+        constexpr uintptr_t kPathUpdateRotationCalls[] = {0x009E0CCA, 0x009E17B5};
+        using PathRotationFn = float(__thiscall*)(void*, float);
+        float __fastcall PathRotationHook(void* handler, void*, float dt)
+        {
+            auto* actor = handler ? *reinterpret_cast<TESObjectREFR**>(static_cast<char*>(handler) + 4) : nullptr;
+            if (actor && g_copyRefs.count(actor->refID))
+                return actor->rotZ;
+            return reinterpret_cast<PathRotationFn>(kPathUpdateRotation)(handler, dt);
+        }
+
+        // UpdateMovementState also calls Actor::SetHeading (vtable +0x2C4) at 0x9E0CEF and 0x9E136A, the engine's only
+        // other writer of the heading. Those 8 bytes become a call here (+3 nops; ecx the actor, edx its vtable, the
+        // heading on the stack, popped as the original does), which leaves a copy's heading alone.
+        constexpr uintptr_t kPathSetHeadingSites[] = {0x009E0CEF, 0x009E136A};
+        constexpr uint8_t kPathSetHeadingBytes[8] = {0x8B, 0x82, 0xC4, 0x02, 0x00, 0x00, 0xFF, 0xD0};
+        using SetHeadingFn = void(__thiscall*)(void*, float);
+        void __fastcall PathSetHeadingHook(TESObjectREFR* actor, void** vtable, float heading)
+        {
+            if (actor && g_copyRefs.count(actor->refID))
+                return;
+            reinterpret_cast<SetHeadingFn>(vtable[0x2C4 / 4])(actor, heading);
+        }
+
+        int PatchSetHeading()
+        {
+            int patched = 0;
+            for (uintptr_t site : kPathSetHeadingSites)
+            {
+                auto* p = reinterpret_cast<uint8_t*>(site);
+                if (std::memcmp(p, kPathSetHeadingBytes, 8) != 0)
+                {
+                    LOG_WARN("Copies: the path set-heading call at %08X isn't what we expect (%02X %02X %02X); not hooked",
+                        static_cast<unsigned>(site), p[0], p[1], p[2]);
+                    continue;
+                }
+                DWORD old = 0;
+                if (!VirtualProtect(p, 8, PAGE_EXECUTE_READWRITE, &old))
+                    continue;
+                int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&PathSetHeadingHook) - (site + 5));
+                p[0] = 0xE8;
+                std::memcpy(p + 1, &rel, 4);
+                p[5] = p[6] = p[7] = 0x90;
+                VirtualProtect(p, 8, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), p, 8);
+                ++patched;
+            }
+            return patched;
+        }
+
+        int PatchCalls(const uintptr_t* sites, size_t count, uintptr_t expect, const void* to, const char* what)
+        {
+            int patched = 0;
+            for (size_t i = 0; i < count; ++i)
+            {
+                uintptr_t site = sites[i];
+                auto* p = reinterpret_cast<uint8_t*>(site);
+                int32_t rel = 0;
+                std::memcpy(&rel, p + 1, 4);
+                if (p[0] != 0xE8 || site + 5 + rel != expect)
+                {
+                    LOG_WARN("Copies: the %s call at %08X isn't what we expect (%02X, to %08X); not hooked", what,
+                        static_cast<unsigned>(site), p[0], static_cast<unsigned>(site + 5 + rel));
+                    continue;
+                }
+                DWORD old = 0;
+                if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old))
+                    continue;
+                int32_t ours = static_cast<int32_t>(reinterpret_cast<uintptr_t>(to) - (site + 5));
+                std::memcpy(p + 1, &ours, 4);
+                VirtualProtect(p, 5, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), p, 5);
+                ++patched;
+            }
+            return patched;
+        }
+    }
+
+    namespace
+    {
+        // Actor::InitiateGetUpPackage (0x8A75A0, vtable slot 0x106): a held copy stays down until the host's NPC gets up
+        constexpr uintptr_t kGetUp = 0x008A75A0;
+        constexpr uintptr_t kGetUpSlots[2] = {0x01086E84, 0x010874C4};
+        uintptr_t g_getUpOrig[2] = {};
+
+        template <int I>
+        void __fastcall GetUpHook(TESObjectREFR* actor, void*)
+        {
+            if (actor && g_heldSeated.count(actor->refID) && actor->refID != g_standingCopy)
+            {
+                ++g_getUpsRefused;
+                return;
+            }
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*)>(g_getUpOrig[I])(actor);
+        }
+
+        // MiddleHighProcess::SitOrSleep (0x009213E0, the MiddleHigh and High process tables): a copy starts sitting
+        // only on the seat its host's NPC is in
+        constexpr uintptr_t kSitOrSleep = 0x009213E0;
+        constexpr uintptr_t kSitOrSleepSlots[2] = {0x01087B14, 0x010892FC};
+        uintptr_t g_sitOrSleepOrig[2] = {};
+
+        template <int I>
+        bool __fastcall SitOrSleepHook(void* process, void*, TESObjectREFR* actor)
+        {
+            auto* p = static_cast<uint8_t*>(process);
+            if (actor && g_copyRefs.count(actor->refID))
+                g_sitSteppedAt[actor->refID] = GetTickCount();
+            if (actor && g_copyRefs.count(actor->refID) && p[0x13D] == 0)
+            {
+                auto* seat = *reinterpret_cast<TESObjectREFR**>(p + 0x140);
+                auto it = g_copySeat.find(actor->refID);
+                if (!seat || it == g_copySeat.end() || it->second != seat->refID)
+                {
+                    ++g_sitsRefused;
+                    ReleaseSeat(actor);
+                    return false;
+                }
+            }
+            return reinterpret_cast<bool(__thiscall*)(void*, TESObjectREFR*)>(g_sitOrSleepOrig[I])(process, actor);
+        }
+
+        bool PatchTableSlot(uintptr_t slot, const void* to, uintptr_t& was, uintptr_t expect)
+        {
+            auto* p = reinterpret_cast<uintptr_t*>(slot);
+            if (*p != expect)
+                return false;
+            DWORD old;
+            if (!VirtualProtect(p, 4, PAGE_READWRITE, &old))
+                return false;
+            was = *p;
+            *p = reinterpret_cast<uintptr_t>(to);
+            VirtualProtect(p, 4, old, &old);
+            return true;
+        }
+
+        bool HookCopySeats()
+        {
+            bool getUp = PatchTableSlot(kGetUpSlots[0], reinterpret_cast<const void*>(&GetUpHook<0>), g_getUpOrig[0], kGetUp);
+            getUp = PatchTableSlot(kGetUpSlots[1], reinterpret_cast<const void*>(&GetUpHook<1>), g_getUpOrig[1], kGetUp) &&
+                getUp;
+            bool sit = PatchTableSlot(kSitOrSleepSlots[0], reinterpret_cast<const void*>(&SitOrSleepHook<0>),
+                g_sitOrSleepOrig[0], kSitOrSleep);
+            sit = PatchTableSlot(kSitOrSleepSlots[1], reinterpret_cast<const void*>(&SitOrSleepHook<1>),
+                g_sitOrSleepOrig[1], kSitOrSleep) && sit;
+            LOG_INFO("Copies: %s; %s", getUp ? "stay seated while the host's NPC sits" :
+                "may get up on their own (the actor tables aren't as expected)", sit ? "sit only where it sits" :
+                "may sit on their own (the process tables aren't as expected)");
+            return getUp && sit;
+        }
+    }
+
+    bool HookCopyTurning()
+    {
+        static bool s_done = false;
+        if (s_done)
+            return true;
+        HookCopySeats();
+        int rotation = PatchCalls(kPathUpdateRotationCalls, 2, kPathUpdateRotation,
+            reinterpret_cast<const void*>(&PathRotationHook), "path rotation");
+        int heading = PatchSetHeading();
+        s_done = true;
+        LOG_INFO("Copies: path rotation hooked at %d of 2 calls, its set-heading at %d of 2 (copies turn only as the "
+            "host's NPC)", rotation, heading);
+        return rotation + heading > 0;
+    }
+    void SetPuppetTurns(uint32_t refId, bool ours)
+    {
+        if (!refId)
+            return;
+        if (ours)
+            g_copyRefs.insert(refId);
+        else
+            g_copyRefs.erase(refId);
+    }
+
+    void SetCopyBodyTurns(TESObjectREFR* actor, bool copy)
+    {
+        TESForm* form = actor ? actor->baseForm : nullptr;
+        if (!form || (form->typeID != kFormType_TESNPC && form->typeID != kFormType_TESCreature))
+            return;
+        if (copy)
+            g_copyRefs.insert(actor->refID);
+        else
+            g_copyRefs.erase(actor->refID);
+        auto* base = static_cast<TESActorBase*>(form);
+        constexpr uint32_t kNoRotate = 0x40000000;
+        auto it = g_noTurnBases.find(form->refID);
+        if (copy)
+        {
+            if (it == g_noTurnBases.end())
+                it = g_noTurnBases.emplace(form->refID, std::make_pair(0, (base->baseData.flags & kNoRotate) != 0)).first;
+            if (it->second.first++ == 0)
+                base->baseData.flags |= kNoRotate;
+        }
+        else if (it != g_noTurnBases.end() && --it->second.first <= 0)
+        {
+            if (!it->second.second)
+                base->baseData.flags &= ~kNoRotate;
+            g_noTurnBases.erase(it);
+        }
+    }
+
+    void ResetCopyTurns()
+    {
+        constexpr uint32_t kNoRotate = 0x40000000;
+        for (const auto& [baseId, state] : g_noTurnBases)
+        {
+            TESForm* form = LookupForm(baseId);
+            if (!state.second && form && (form->typeID == kFormType_TESNPC || form->typeID == kFormType_TESCreature))
+                static_cast<TESActorBase*>(form)->baseData.flags &= ~kNoRotate;
+        }
+        g_noTurnBases.clear();
+        g_copyRefs.clear();
+        g_copySeat.clear();
+        g_copySpot.clear();
+        g_heldSeated.clear();
+        g_sitSteppedAt.clear();
+    }
+
+    void SetCopySeat(TESObjectREFR* actor, uint32_t seat, bool held)
+    {
+        if (!actor)
+            return;
+        if (seat)
+            g_copySeat[actor->refID] = seat;
+        else
+            g_copySeat.erase(actor->refID);
+        if (held)
+            g_heldSeated.insert(actor->refID);
+        else
+            g_heldSeated.erase(actor->refID);
+    }
+
+    void SeatCounts(uint32_t& sitsRefused, uint32_t& getUpsRefused)
+    {
+        sitsRefused = g_sitsRefused;
+        getUpsRefused = g_getUpsRefused;
+        g_sitsRefused = g_getUpsRefused = 0;
+    }
 
     TESObjectREFR* SpawnStandIn(const char* name, const net::PlayerLooks* looks)
     {
@@ -547,7 +851,7 @@ namespace game
         template <int I>
         bool __fastcall LoadIdleHook(void* process, void*, TESObjectREFR* actor)
         {
-            if (actor && IsStandIn(actor))
+            if (actor && (IsStandIn(actor) || !LoadsSeatLoop(actor)))
             {
                 ++g_idlesRefused;
                 return false;
@@ -562,7 +866,7 @@ namespace game
         bool __fastcall StartIdleHook(void* process, void*, TESObjectREFR* actor, void* idle, int playType, int start,
             int force, int check)
         {
-            if (!idle && actor && IsStandIn(actor))
+            if (!idle && actor && (IsStandIn(actor) || !PicksOwnIdles(actor)))
             {
                 ++g_idlesRefused;
                 return false;
@@ -958,6 +1262,18 @@ namespace game
         g_scripts->CallFunctionAlt(s_script, ref, 7, bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6));
     }
 
+    bool HasInventoryChanges(TESObjectREFR* ref)
+    {
+        return ref && ref->extraDataList.GetByType(0x15) != nullptr;
+    }
+
+    // stock a container from its base the game's own way (TESObjectREFR::ResetInventory 0x00574920)
+    void StockContainer(TESObjectREFR* ref)
+    {
+        if (ref)
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*, bool)>(0x00574920)(ref, false);
+    }
+
     // the player's camera (PlayerCharacter_SetFirstPerson 0x00950110; bThirdPerson at +0x64C)
     bool IsThirdPerson()
     {
@@ -1020,8 +1336,11 @@ namespace game
 
     void SetWeaponOut(TESObjectREFR* ref, bool out)
     {
-        if (IsActor(ref))
-            reinterpret_cast<void(__thiscall*)(TESObjectREFR*, bool)>(addr::kActorSetWeaponOut)(ref, out);
+        if (!IsActor(ref))
+            return;
+        g_ourWeaponCall = true;
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, bool)>(addr::kActorSetWeaponOut)(ref, out);
+        g_ourWeaponCall = false;
     }
 
     bool Jump(TESObjectREFR* ref)
@@ -1800,6 +2119,57 @@ namespace game
         return process && process->processLevel <= 1 ? reinterpret_cast<const uint8_t*>(process)[0x13C] : 0;
     }
 
+    namespace
+    {
+        // BaseProcess::PushActorAway (process vtable +0x418)
+        struct PushFrom { float x, y, z; };
+        using PushFn = void(__thiscall*)(void*, TESObjectREFR*, PushFrom, float);
+        constexpr uint32_t kPushSlot = 0x418 / 4;
+        std::map<uintptr_t, PushFn> g_pushOrig;   // process vtable -> its own push
+        std::vector<PushSeen> g_pushes;
+        bool g_replayingPush = false;
+
+        void __fastcall PushHook(void* process, void*, TESObjectREFR* actor, PushFrom from, float force)
+        {
+            auto it = g_pushOrig.find(*reinterpret_cast<uintptr_t*>(process));
+            if (!g_replayingPush && actor && g_pushes.size() < 64)
+                g_pushes.push_back({actor->refID, from.x, from.y, from.z, force});
+            if (it != g_pushOrig.end())
+                it->second(process, actor, from, force);
+        }
+    }
+
+    void WatchPushes(TESObjectREFR* actor)
+    {
+        void* process = actor && IsActor(actor) ? static_cast<Actor*>(actor)->baseProcess : nullptr;
+        if (!process)
+            return;
+        auto** table = *reinterpret_cast<void***>(process);
+        uintptr_t key = reinterpret_cast<uintptr_t>(table);
+        if (g_pushOrig.count(key) || table[kPushSlot] == reinterpret_cast<void*>(&PushHook))
+            return;
+        DWORD old;
+        if (!VirtualProtect(&table[kPushSlot], 4, PAGE_READWRITE, &old))
+            return;
+        g_pushOrig[key] = reinterpret_cast<PushFn>(table[kPushSlot]);
+        table[kPushSlot] = reinterpret_cast<void*>(&PushHook);
+        VirtualProtect(&table[kPushSlot], 4, old, &old);
+        LOG_INFO("Pushes: watching the pushes of processes of table %08X", static_cast<unsigned>(key));
+    }
+
+    std::vector<PushSeen> TakePushes() { return std::move(g_pushes); }
+
+    bool PushLike(TESObjectREFR* actor, float x, float y, float z, float force)
+    {
+        void* process = actor && IsActor(actor) && !IsDead(actor) ? static_cast<Actor*>(actor)->baseProcess : nullptr;
+        if (!process)
+            return false;
+        auto** table = *reinterpret_cast<void***>(process);
+        g_replayingPush = true;
+        reinterpret_cast<PushFn>(table[kPushSlot])(process, actor, PushFrom{x, y, z}, force);
+        g_replayingPush = false;
+        return true;
+    }
 
     void KnockOver(TESObjectREFR* ref)
     {
@@ -2110,6 +2480,40 @@ namespace game
         RefsNear(SameType, kFormType_TESObjectCONT, out, range, alsoFarInteriors);
     }
 
+    void TerminalsNear(std::vector<TESObjectREFR*>& out, float range, bool alsoFarInteriors)
+    {
+        RefsNear(SameType, kFormType_BGSTerminal, out, range, alsoFarInteriors);
+    }
+
+    bool ReadTerminal(TESObjectREFR* ref, net::TerminalState& out)
+    {
+        if (!ref || !ref->baseForm || ref->baseForm->typeID != kFormType_BGSTerminal)
+            return false;
+        void* list = &ref->extraDataList;
+        out.ref = ref->refID;
+        out.state = reinterpret_cast<uint8_t(__thiscall*)(void*)>(0x0041BF50)(list);
+        out.lock = reinterpret_cast<int8_t(__thiscall*)(void*)>(0x0041C060)(list);
+        return true;
+    }
+
+    void WriteTerminal(TESObjectREFR* ref, const net::TerminalState& state)
+    {
+        if (!ref || !ref->baseForm || ref->baseForm->typeID != kFormType_BGSTerminal)
+            return;
+        void* list = &ref->extraDataList;
+        reinterpret_cast<void(__thiscall*)(void*, uint8_t)>(0x0041BE10)(list, state.state);
+        reinterpret_cast<void(__thiscall*)(void*, int8_t)>(0x0041BF80)(list, state.lock);
+        using MarkFn = void(__thiscall*)(TESObjectREFR*, uint32_t);
+        reinterpret_cast<MarkFn>((*reinterpret_cast<void***>(ref))[0x12])(ref, 0x80000000u);
+    }
+
+    void ActorsNear(std::vector<TESObjectREFR*>& out, float range)
+    {
+        RefsNear([](uint8_t type, uint8_t) { return type == kFormType_TESNPC || type == kFormType_TESCreature; }, 0,
+            out, range);
+        out.erase(std::remove_if(out.begin(), out.end(), [](TESObjectREFR* r) { return !IsActor(r); }), out.end());
+    }
+
     namespace
     {
         struct ListNode { void* data; ListNode* next; };
@@ -2125,6 +2529,41 @@ namespace game
         {
             TESForm* form = LookupForm(id);
             return form && form->typeID == kFormType_TESQuest ? form : nullptr;
+        }
+
+        // each variable of a quest's script (TESQuest +0x5C ScriptLocals, +0x0C list of
+        // ScriptLocalVariable: id +0, value +8, whole number flag +0x10)
+        template <class F>
+        void ForLocals(const uint8_t* locals, F&& fn)
+        {
+            if (!locals)
+                return;
+            const void* const* node = *reinterpret_cast<const void* const* const*>(locals + 0x0C);
+            for (int guard = 0; node && guard < 512; ++guard)
+            {
+                auto* var = static_cast<uint8_t*>(const_cast<void*>(node[0]));
+                if (var)
+                    fn(*reinterpret_cast<uint32_t*>(var), *reinterpret_cast<uint64_t*>(var + 8));
+                node = static_cast<const void* const*>(node[1]);
+            }
+        }
+
+        template <class F>
+        void ForQuestVars(const TESForm* quest, F&& fn)
+        {
+            ForLocals(At<const uint8_t*>(quest, 0x5C), fn);
+        }
+
+        // an object's script variables (ExtraScript 0x0D: script +0x0C, ScriptLocals +0x10)
+        template <class F>
+        void ForRefVars(TESObjectREFR* ref, F&& fn)
+        {
+            using GetByTypeFn = const void*(__thiscall*)(const void* list, uint8_t type);
+            if (!ref)
+                return;
+            const void* extra = reinterpret_cast<GetByTypeFn>(addr::kExtraListGetByType)(&ref->extraDataList, 0x0D);
+            if (extra)
+                ForLocals(At<const uint8_t*>(extra, 0x10), fn);
         }
 
         void ReadQuestInto(const TESForm* quest, QuestInfo& q)
@@ -2147,6 +2586,7 @@ namespace game
                     q.objectives.push_back({At<uint32_t>(item, layout::kObjectiveId),
                         At<uint32_t>(item, layout::kObjectiveStatus)});
             });
+            ForQuestVars(quest, [&](uint32_t id, uint64_t& bits) { q.vars.push_back({id, bits}); });
         }
     }
 
@@ -2175,6 +2615,38 @@ namespace game
         return true;
     }
 
+    void ReadRefVars(TESObjectREFR* ref, std::vector<std::pair<uint32_t, uint64_t>>& out)
+    {
+        out.clear();
+        ForRefVars(ref, [&](uint32_t id, uint64_t& bits) { out.push_back({id, bits}); });
+    }
+
+    void WriteRefVars(TESObjectREFR* ref, const std::vector<std::pair<uint32_t, uint64_t>>& vars)
+    {
+        ForRefVars(ref, [&](uint32_t id, uint64_t& bits)
+        {
+            for (auto& [hostId, hostBits] : vars)
+                if (hostId == id)
+                    bits = hostBits;
+        });
+    }
+
+    // every global (DataHandler +0xE8): id, editor id, constant, value
+    void ForEachGlobal(const std::function<void(uint32_t, const char*, bool, float)>& fn)
+    {
+        const void* data = *reinterpret_cast<const void* const*>(addr::kDataHandler);
+        if (!data)
+            return;
+        ForEachIn(static_cast<const char*>(data) + 0xE8, [&](void* g) {
+            auto* form = static_cast<TESForm*>(g);
+            if (form->typeID != kFormType_TESGlobal)
+                return;
+            const char* name = *reinterpret_cast<const char* const*>(static_cast<const char*>(g) + 0x18);
+            fn(form->refID, name ? name : "", (form->flags & 0x40) != 0,
+                *reinterpret_cast<const float*>(static_cast<const char*>(g) + 0x24));
+        });
+    }
+
     void SetQuestFlags(uint32_t id, uint8_t flags)
     {
         if (TESForm* quest = QuestById(id))
@@ -2200,6 +2672,202 @@ namespace game
                     At<uint32_t>(item, layout::kObjectiveId) == objective)
                     *reinterpret_cast<uint32_t*>(static_cast<char*>(item) + layout::kObjectiveStatus) = status;
             });
+    }
+
+    namespace
+    {
+        // a friend's object scripts writing quests' variables and globals, sent to the host while it doesn't run our
+        // place. ScriptRunManager::Run (0x5E2590) says which script runs; ScriptLocals::SetVariable (0x5A9290) and
+        // TESGlobal::SetValue (0x46DCE0) do the writes
+        struct Running
+        {
+            const TESForm* script;
+            const void* locals;
+        };
+        thread_local std::vector<Running> t_running;
+        std::function<void(uint32_t, uint16_t, float)> g_sendWrite;
+        std::unordered_map<const void*, uint32_t> g_questOfLocals;
+        uint32_t g_questsMappedAt = 0;
+
+        // a script of its own (not a quest's, a line's or a stage's), writing something other than its own variables
+        bool ObjectScriptWrites(const void* target)
+        {
+            if (t_running.empty())
+                return false;
+            const Running& r = t_running.back();
+            return r.script && r.locals != target && r.script->refID && (r.script->refID >> 24) != 0xFF &&
+                At<uint16_t>(r.script, 0x28) == 0;   // Script info.type: 0 object, 1 quest, 0x100 effect
+        }
+
+        uint32_t QuestOfLocals(const void* locals)
+        {
+            auto it = g_questOfLocals.find(locals);
+            if (it != g_questOfLocals.end())
+                return it->second;
+            uint32_t now = GetTickCount();
+            if (g_questsMappedAt && now - g_questsMappedAt < 5000)
+                return 0;
+            g_questsMappedAt = now ? now : 1;
+            g_questOfLocals.clear();
+            const void* data = *reinterpret_cast<const void* const*>(addr::kDataHandler);
+            if (data)
+                ForEachIn(static_cast<const char*>(data) + layout::kDataHandlerQuests, [](void* quest)
+                {
+                    if (const void* own = At<const void*>(quest, layout::kQuestLocals))
+                        g_questOfLocals[own] = static_cast<TESForm*>(quest)->refID;
+                });
+            it = g_questOfLocals.find(locals);
+            return it != g_questOfLocals.end() ? it->second : 0;
+        }
+
+        using RunScriptFn = bool(__thiscall*)(void*, TESForm*, TESObjectREFR*, void*, TESObjectREFR*, bool, bool, bool,
+            float);
+        RunScriptFn g_runScriptOriginal = nullptr;
+        bool __fastcall RunScriptHook(void* manager, void*, TESForm* script, TESObjectREFR* owner, void* locals,
+            TESObjectREFR* container, bool partial, bool effectStart, bool effectFinish, float seconds)
+        {
+            t_running.push_back({script, locals});
+            bool ok = g_runScriptOriginal(manager, script, owner, locals, container, partial, effectStart, effectFinish,
+                seconds);
+            t_running.pop_back();
+            return ok;
+        }
+
+        using SetVariableFn = void(__thiscall*)(void*, uint32_t, double);
+        SetVariableFn g_setVariableOriginal = nullptr;
+        void __fastcall SetVariableHook(void* locals, void*, uint32_t id, double value)
+        {
+            g_setVariableOriginal(locals, id, value);
+            if (g_sendWrite && ObjectScriptWrites(locals))
+                if (uint32_t quest = QuestOfLocals(locals))
+                    g_sendWrite(quest, static_cast<uint16_t>(id), static_cast<float>(value));
+        }
+
+        using SetGlobalFn = void(__thiscall*)(TESForm*, float);
+        SetGlobalFn g_setGlobalOriginal = nullptr;
+        void __fastcall SetGlobalHook(TESForm* global, void*, float value)
+        {
+            g_setGlobalOriginal(global, value);
+            if (g_sendWrite && global && ObjectScriptWrites(nullptr) && (global->refID >> 24) != 0xFF)
+                g_sendWrite(global->refID, net::FriendVarWrite::kGlobalVar, value);
+        }
+
+        // jump from the function's first `size` bytes (whole instructions, checked) to ours; the original runs from a
+        // copy of them
+        void* Detour(uintptr_t at, const uint8_t* expect, size_t size, const void* hook, const char* what)
+        {
+            auto* p = reinterpret_cast<uint8_t*>(at);
+            if (std::memcmp(p, expect, size) != 0)
+            {
+                LOG_WARN("Friend writes: %s doesn't start as expected (%02X %02X %02X); not hooked", what, p[0], p[1],
+                    p[2]);
+                return nullptr;
+            }
+            auto* tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE));
+            if (!tramp)
+                return nullptr;
+            std::memcpy(tramp, expect, size);
+            tramp[size] = 0xE9;
+            int32_t back = static_cast<int32_t>((at + size) - (reinterpret_cast<uintptr_t>(tramp) + size + 5));
+            std::memcpy(tramp + size + 1, &back, 4);
+            FlushInstructionCache(GetCurrentProcess(), tramp, 32);
+            DWORD old = 0;
+            if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old))
+                return nullptr;
+            p[0] = 0xE9;
+            int32_t to = static_cast<int32_t>(reinterpret_cast<uintptr_t>(hook) - (at + 5));
+            std::memcpy(p + 1, &to, 4);
+            for (size_t i = 5; i < size; ++i)
+                p[i] = 0x90;
+            VirtualProtect(p, size, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), p, size);
+            return tramp;
+        }
+    }
+
+    namespace
+    {
+        // Actor::SetWantWeaponDrawn (0x8A6840): a copy's or another player's character's own AI doesn't draw or put
+        // away its weapon; ours does, as the host's NPC or the player has it
+        using WantWeaponFn = void(__thiscall*)(TESObjectREFR*, bool);
+        WantWeaponFn g_wantWeaponOriginal = nullptr;
+        uint32_t g_weaponsRefused = 0;
+        void __fastcall WantWeaponHook(TESObjectREFR* actor, void*, bool out)
+        {
+            if (!g_ourWeaponCall && actor && (g_copyRefs.count(actor->refID) || IsStandIn(actor)))
+            {
+                ++g_weaponsRefused;
+                return;
+            }
+            g_wantWeaponOriginal(actor, out);
+        }
+    }
+
+    bool HookCopyWeapons()
+    {
+        static bool s_done = false;
+        if (s_done)
+            return g_wantWeaponOriginal != nullptr;
+        s_done = true;
+        static const uint8_t kStart[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};   // push ebp; mov ebp,esp; sub esp,10h
+        g_wantWeaponOriginal = reinterpret_cast<WantWeaponFn>(Detour(addr::kActorSetWeaponOut, kStart, sizeof(kStart),
+            reinterpret_cast<const void*>(&WantWeaponHook), "Actor::SetWantWeaponDrawn"));
+        LOG_INFO("Copies: %s", g_wantWeaponOriginal ? "draw and put away their weapons only as the host's NPC or the "
+            "player does" : "weapon hook not set");
+        return g_wantWeaponOriginal != nullptr;
+    }
+
+    uint32_t CopyWeaponsRefused()
+    {
+        return g_weaponsRefused;
+    }
+
+    bool HookFriendWrites()
+    {
+        static bool s_done = false, s_ok = false;
+        if (s_done)
+            return s_ok;
+        s_done = true;
+        static const uint8_t kRunScript[] = {0x55, 0x8B, 0xEC, 0x6A, 0xFF};                    // push ebp; mov ebp,esp; push -1
+        static const uint8_t kSetVariable[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x20};            // ...; sub esp,20h
+        static const uint8_t kSetGlobal[] = {0x55, 0x8B, 0xEC, 0x51, 0x89, 0x4D, 0xFC};       // ...; push ecx; mov [ebp-4],ecx
+        g_runScriptOriginal = reinterpret_cast<RunScriptFn>(Detour(0x005E2590, kRunScript, sizeof(kRunScript),
+            reinterpret_cast<const void*>(&RunScriptHook), "ScriptRunManager::Run"));
+        if (!g_runScriptOriginal)
+            return false;
+        g_setVariableOriginal = reinterpret_cast<SetVariableFn>(Detour(0x005A9290, kSetVariable, sizeof(kSetVariable),
+            reinterpret_cast<const void*>(&SetVariableHook), "ScriptLocals::SetVariable"));
+        g_setGlobalOriginal = reinterpret_cast<SetGlobalFn>(Detour(0x0046DCE0, kSetGlobal, sizeof(kSetGlobal),
+            reinterpret_cast<const void*>(&SetGlobalHook), "TESGlobal::SetValue"));
+        s_ok = g_setVariableOriginal && g_setGlobalOriginal;
+        LOG_INFO("Friend writes: %s", s_ok ? "quest variables and globals our object scripts set can go to the host" :
+            "not hooked");
+        return s_ok;
+    }
+
+    void SetFriendWrites(std::function<void(uint32_t, uint16_t, float)> send)
+    {
+        g_sendWrite = std::move(send);
+    }
+
+    bool ApplyFriendWrite(uint32_t form, uint16_t var, float value)
+    {
+        if (var == net::FriendVarWrite::kGlobalVar)
+            return SetGlobalNumber(form, value);
+        TESForm* quest = QuestById(form);
+        bool set = false;
+        if (quest)
+            ForQuestVars(quest, [&](uint32_t v, uint64_t& bits)
+            {
+                if (v == var)
+                {
+                    double d = value;
+                    std::memcpy(&bits, &d, 8);
+                    set = true;
+                }
+            });
+        return set;
     }
 
     void QuestFingerprints(std::vector<std::pair<uint32_t, uint32_t>>& out)
@@ -2230,9 +2898,19 @@ namespace game
                     mix(At<uint32_t>(item, layout::kObjectiveStatus));
                 }
             });
+            ForQuestVars(static_cast<TESForm*>(quest), [&](uint32_t id, uint64_t& bits)
+            {
+                mix(id);
+                mix(static_cast<uint32_t>(bits));
+                mix(static_cast<uint32_t>(bits >> 32));
+            });
             out.push_back({static_cast<TESForm*>(quest)->refID, h});
         });
     }
+
+    constexpr size_t kQuestLocals = 0x5C;
+    constexpr uintptr_t kCreateEventList = 0x005ABF60;  // Script::CreateEventList
+    void* DetachedScriptOf(void** slot);
 
     void WriteQuest(const QuestInfo& q)
     {
@@ -2248,6 +2926,25 @@ namespace game
             bool done = std::find(q.done.begin(), q.done.end(), id) != q.done.end();
             static_cast<uint8_t*>(st)[layout::kStageDone] = done ? 1 : 0;
         });
+        if (!q.vars.empty() && !At<void*>(quest, kQuestLocals))
+        {
+            void** slot = reinterpret_cast<void**>(reinterpret_cast<char*>(quest) + layout::kQuestScript);
+            void* script = *slot ? *slot : DetachedScriptOf(slot);
+            if (script)
+                if (void* locals = reinterpret_cast<void*(__thiscall*)(void*)>(kCreateEventList)(script))
+                {
+                    *reinterpret_cast<void**>(reinterpret_cast<char*>(quest) + kQuestLocals) = locals;
+                    LOG_INFO("Quests: %08X had no variables here (its script never ran); made them for the host's",
+                        q.id);
+                }
+        }
+        if (!q.vars.empty())
+            ForQuestVars(quest, [&](uint32_t id, uint64_t& bits)
+            {
+                for (auto& [hostId, hostBits] : q.vars)
+                    if (hostId == id)
+                        bits = hostBits;
+            });
         ForEachIn(base + layout::kQuestObjectives, [&](void* item)
         {
             if (*static_cast<uintptr_t*>(item) != addr::kQuestObjectiveVtbl)
@@ -2325,6 +3022,14 @@ namespace game
             }
         });
         return detached;
+    }
+
+    void* DetachedScriptOf(void** slot)
+    {
+        for (const coop::DetachedSlot& d : g_detachedQuestScripts)
+            if (d.slot == slot)
+                return d.script;
+        return nullptr;
     }
 
     size_t PutBackQuestScripts()
@@ -2713,10 +3418,462 @@ namespace game
         return g_makeOptions != 0;
     }
 
+    bool IsMerchant(TESObjectREFR* ref)
+    {
+        using GetByTypeFn = const void*(__thiscall*)(const void* list, uint8_t type);
+        const void* extra = ref ? reinterpret_cast<GetByTypeFn>(addr::kExtraListGetByType)(&ref->extraDataList,
+            layout::kExtraMerchantContainer) : nullptr;
+        return extra && At<TESObjectREFR*>(extra, layout::kMerchantContainerRef);
+    }
+
+    bool RunWorldCommand(const net::WorldCommand& m, TESObjectREFR* friendPlayer)
+    {
+        TESForm* a = LookupForm(m.a);
+        TESForm* b = LookupForm(m.b);
+        TESObjectREFR* player = Player();
+        if (!a || !b || !player)
+            return false;
+        switch (m.kind)
+        {
+        case net::WorldCommandKind::SetEnemy:
+        case net::WorldCommandKind::SetAlly:
+        {
+            Script* s = m.kind == net::WorldCommandKind::SetEnemy ? g_setEnemy : g_setAlly;
+            if (!s || a->typeID != kFormType_TESFaction || b->typeID != kFormType_TESFaction)
+                return false;
+            g_scripts->CallFunctionAlt(s, player, 4, a, b, static_cast<uint32_t>(m.c), static_cast<uint32_t>(m.d));
+            return true;
+        }
+        case net::WorldCommandKind::AddFormToFormList:
+            if (!g_addToList || a->typeID != kFormType_BGSListForm)
+                return false;
+            g_scripts->CallFunctionAlt(g_addToList, player, 2, a, b);
+            return true;
+        case net::WorldCommandKind::StartConversation:
+        {
+            auto* speaker = static_cast<TESObjectREFR*>(a);
+            auto* target = static_cast<TESObjectREFR*>(b);
+            TESForm* topic = m.c ? LookupForm(static_cast<uint32_t>(m.c)) : nullptr;
+            if (!IsActor(speaker) || !IsActor(target) || speaker == player || target == player || IsDead(speaker) ||
+                IsDead(target) || !speaker->parentCell || !target->parentCell || (m.c && !topic))
+                return false;
+            if (topic && g_startConversationTopic)
+                g_scripts->CallFunctionAlt(g_startConversationTopic, speaker, 2, target, topic);
+            else if (!topic && g_startConversation)
+                g_scripts->CallFunctionAlt(g_startConversation, speaker, 1, target);
+            else
+                return false;
+            return true;
+        }
+        case net::WorldCommandKind::PlayGroup:
+        case net::WorldCommandKind::SetDestroyed:
+        {
+            auto* object = static_cast<TESObjectREFR*>(a);
+            if (!a->GetIsReference() || IsActor(object) || m.c < 0)
+                return false;
+            if (m.kind == net::WorldCommandKind::SetDestroyed)
+            {
+                SetDestroyedFlag(object, m.c != 0);
+                return true;
+            }
+            return m.c < net::kAnimGroupCount && PlayObjectGroup(object, static_cast<uint16_t>(m.c), m.d != 0);
+        }
+        case net::WorldCommandKind::SetScale:
+        {
+            if (!a->GetIsReference() || m.c <= 0 || m.c > 10000)
+                return false;
+            SetScaleOf(static_cast<TESObjectREFR*>(a), m.c / 1000.0f);
+            return true;
+        }
+        case net::WorldCommandKind::SetRestrained:
+        case net::WorldCommandKind::SetUnconscious:
+        case net::WorldCommandKind::Resurrect:
+        {
+            auto* npc = static_cast<TESObjectREFR*>(a);
+            bool resurrect = m.kind == net::WorldCommandKind::Resurrect;
+            Script* s = resurrect ? g_sceneResurrect : m.kind == net::WorldCommandKind::SetRestrained ?
+                g_sceneRestrained : g_sceneUnconscious;
+            if (!s || !IsActor(npc) || npc == player || !npc->parentCell || (resurrect != IsDead(npc)))
+                return false;
+            g_scripts->CallFunctionAlt(s, npc, 1, static_cast<uint32_t>(m.c ? 1 : 0));
+            return true;
+        }
+        case net::WorldCommandKind::KnockOver:
+        {
+            // tipped over in a friend's game
+            auto* npc = static_cast<TESObjectREFR*>(a);
+            if (!IsActor(npc) || npc == player || IsDead(npc) || KnockedState(npc) != 0 || !npc->parentCell)
+                return false;
+            KnockOver(npc);
+            return true;
+        }
+        case net::WorldCommandKind::PlaceAtMe:
+        {
+            TESObjectREFR* at = m.a == net::kPlayerTarget ? friendPlayer :
+                a->GetIsReference() ? static_cast<TESObjectREFR*>(a) : nullptr;
+            bool actorBase = b->typeID == kFormType_TESNPC || b->typeID == kFormType_TESCreature ||
+                b->typeID == kFormType_TESLevCreature || b->typeID == kFormType_TESLevCharacter;
+            if (!g_scenePlace || !at || !at->parentCell || !actorBase || m.c < 1 || m.c > 8)
+                return false;
+            g_scripts->CallFunctionAlt(g_scenePlace, at, 2, b, static_cast<uint32_t>(m.c));
+            LOG_INFO("Scripted: placed %d of %08X at %08X (%s), as a friend's script did", m.c, b->refID, at->refID,
+                Name(at));
+            return true;
+        }
+        case net::WorldCommandKind::StartCombat:
+        {
+            auto* npc = static_cast<TESObjectREFR*>(a);
+            TESObjectREFR* target = m.b == net::kPlayerTarget ? friendPlayer : static_cast<TESObjectREFR*>(b);
+            if (!g_sceneCombat || !IsActor(npc) || npc == player || IsDead(npc) || !npc->parentCell || !target ||
+                !IsActor(target) || IsDead(target) || target == npc)
+                return false;
+            if (m.b == net::kPlayerTarget)
+            {
+                coop::Pose me, at;
+                constexpr float kNear = 6000;
+                bool hostThere = GetPose(player, me) && GetPose(npc, at) && me.space == at.space &&
+                    (me.x - at.x) * (me.x - at.x) + (me.y - at.y) * (me.y - at.y) < kNear * kNear;
+                if (hostThere)
+                    target = player;
+            }
+            g_scripts->CallFunctionAlt(g_sceneCombat, npc, 1, target);
+            LOG_INFO("Scripted: %08X starts a fight with %08X (%s)", npc->refID, target->refID, Name(target));
+            return true;
+        }
+        case net::WorldCommandKind::Say:
+        case net::WorldCommandKind::SayTo:
+        case net::WorldCommandKind::AddScriptPackage:
+        case net::WorldCommandKind::EvaluatePackage:
+        {
+            auto* npc = static_cast<TESObjectREFR*>(a);
+            if (!IsActor(npc) || npc == player || IsDead(npc) || !npc->parentCell)
+                return false;
+            if (m.kind == net::WorldCommandKind::AddScriptPackage)
+            {
+                if (!g_sceneAddPackage || b->typeID != kFormType_TESPackage)
+                    return false;
+                g_scripts->CallFunctionAlt(g_sceneAddPackage, npc, 1, b);
+                return true;
+            }
+            if (m.kind == net::WorldCommandKind::EvaluatePackage)
+            {
+                if (!g_sceneEvaluate)
+                    return false;
+                g_scripts->CallFunctionAlt(g_sceneEvaluate, npc, 0);
+                return true;
+            }
+            TESForm* topic = LookupForm(static_cast<uint32_t>(m.c));
+            if (!topic || topic->typeID != kFormType_TESTopic)
+                return false;
+            if (m.kind == net::WorldCommandKind::Say)
+            {
+                if (!g_sceneSay)
+                    return false;
+                g_scripts->CallFunctionAlt(g_sceneSay, npc, 2, topic, static_cast<uint32_t>(m.d));
+                return true;
+            }
+            auto* target = static_cast<TESObjectREFR*>(b);
+            if (!g_sceneSayTo || !IsActor(target) || target == player)
+                return false;
+            g_scripts->CallFunctionAlt(g_sceneSayTo, npc, 3, target, topic, static_cast<uint32_t>(m.d));
+            return true;
+        }
+        }
+        return false;
+    }
+
+    void SetOwner(TESObjectREFR* ref, uint32_t owner)
+    {
+        if (!ref)
+            return;
+        if (!owner && g_ownToPlayer)
+            g_scripts->CallFunctionAlt(g_ownToPlayer, ref, 0);
+        else if (TESForm* form = LookupForm(owner); form && g_ownToForm)
+            g_scripts->CallFunctionAlt(g_ownToForm, ref, 1, form);
+    }
+
+    TESObjectREFR* CurrentSeat(TESObjectREFR* actor)
+    {
+        if (!actor || !IsActor(actor))
+            return nullptr;
+        auto* process = static_cast<Actor*>(actor)->baseProcess;
+        if (!process || process->processLevel > 1)
+            return nullptr;
+        constexpr uintptr_t kGetCurrentFurniture = 0x008D8B80;
+        return reinterpret_cast<TESObjectREFR*(__thiscall*)(void*)>(kGetCurrentFurniture)(process);
+    }
+
+    bool ReleaseSeat(TESObjectREFR* actor)
+    {
+        if (!actor || !IsActor(actor))
+            return false;
+        auto* process = static_cast<Actor*>(actor)->baseProcess;
+        if (!process || process->processLevel > 1)
+            return false;
+        // Decomp: MiddleHighProcess +0x13D sit state, +0x140 furniture,
+        // +0x144 marker index (0x7F none); ClearReservation 0x914B40, ClearFurnitureMarker 0x92C680 (thiscall);
+        // TESObjectREFR::SetMarkerUsed 0x568020 / SetMarkerReserved 0x568150 (thiscall: index, bool), 30 markers
+        auto* p = reinterpret_cast<uint8_t*>(process);
+        auto* seat = *reinterpret_cast<TESObjectREFR**>(p + 0x140);
+        uint8_t index = p[0x144];
+        using ProcessFn = void(__thiscall*)(void*);
+        using MarkerFn = void(__thiscall*)(TESObjectREFR*, uint32_t, bool);
+        reinterpret_cast<ProcessFn>(0x00914B40)(process);
+        reinterpret_cast<ProcessFn>(0x0092C680)(process);
+        if (seat && index < 30 && LookupRef(seat->refID) == seat)
+        {
+            reinterpret_cast<MarkerFn>(0x00568020)(seat, index, false);
+            reinterpret_cast<MarkerFn>(0x00568150)(seat, index, false);
+        }
+        p[0x13D] = 0;
+        return seat != nullptr;
+    }
+
+    namespace
+    {
+        struct FurnitureMark { float x, y, z; uint16_t heading; uint8_t type, pad; };
+        static_assert(sizeof(FurnitureMark) == 16, "FurnitureMark is 16 bytes");
+        using MarkerFn = void(__thiscall*)(TESObjectREFR*, uint32_t, bool);
+        using UsedFn = bool(__thiscall*)(TESObjectREFR*, uint32_t, bool);
+        // TESObjectREFR::SetMarkerUsed / SetMarkerReserved / GetMarkerUsed
+        constexpr uintptr_t kSetMarkerUsed = 0x00568020, kSetMarkerReserved = 0x00568150, kGetMarkerUsed = 0x00567F80;
+
+        // free spots marked used that no actor here sits in
+        int FreeStaleSpots(TESObjectREFR* seat)
+        {
+            const TESObjectCELL* cell = seat ? seat->parentCell : nullptr;
+            if (!cell)
+                return 0;
+            uint32_t held = 0;
+            for (auto* node = &cell->objectList.m_listHead; node; node = node->next)
+            {
+                TESObjectREFR* ref = node->data;
+                if (!ref || !IsActor(ref) || CurrentSeat(ref) != seat)
+                    continue;
+                uint8_t index = reinterpret_cast<uint8_t*>(static_cast<Actor*>(ref)->baseProcess)[0x144];
+                if (index < 30)
+                    held |= 1u << index;
+            }
+            int freed = 0;
+            for (uint32_t i = 0; i < 30; ++i)
+            {
+                if ((held & (1u << i)) || !reinterpret_cast<UsedFn>(kGetMarkerUsed)(seat, i, false))
+                    continue;
+                reinterpret_cast<MarkerFn>(kSetMarkerUsed)(seat, i, false);
+                reinterpret_cast<MarkerFn>(kSetMarkerReserved)(seat, i, false);
+                ++freed;
+            }
+            return freed;
+        }
+    }
+
+    SeatState ReadSeat(TESObjectREFR* actor)
+    {
+        SeatState s;
+        if (!actor || !IsActor(actor))
+            return s;
+        uint8_t sit = SitState(actor);
+        TESObjectREFR* seat = sit ? CurrentSeat(actor) : nullptr;
+        if (!seat)
+            return s;
+        uint8_t index = reinterpret_cast<uint8_t*>(static_cast<Actor*>(actor)->baseProcess)[0x144];
+        // seats and beds only (TESFurniture::IsFurnitureSitMarker / SleepMarker); a use spot plays as an idle
+        FurnitureMark mark{};
+        if (index < 30 && reinterpret_cast<bool(__thiscall*)(TESObjectREFR*, int, FurnitureMark*)>(0x00568500)(seat, index,
+            &mark) && !(mark.type < 10 || (mark.type >= 10 && mark.type <= 20) || mark.type == 26))
+            return s;
+        s.seat = seat->refID;
+        s.index = index;
+        s.phase = sit == 4 || sit == 9 ? net::NpcSeat::kSeated : sit == 5 || sit == 10 ? net::NpcSeat::kGettingUp :
+            net::NpcSeat::kSittingDown;
+        return s;
+    }
+
+    bool SitLikeHost(TESObjectREFR* actor, TESObjectREFR* seat, uint8_t index, bool instant, const char** why)
+    {
+        auto fail = [why](const char* reason) {
+            if (why)
+                *why = reason;
+            return false;
+        };
+        if (!actor || !IsActor(actor) || actor == Player())
+            return fail("not an NPC");
+        if (!seat || !seat->baseForm || seat->baseForm->typeID != kFormType_TESFurniture)
+            return fail("not furniture here");
+        if (!Is3DLoaded(actor) || !Is3DLoaded(seat))
+            return fail("not loaded");
+        auto* process = static_cast<Actor*>(actor)->baseProcess;
+        if (!process || process->processLevel > 1)
+            return fail("no high process");
+        if (IsTalking(actor))
+            return fail("talking with a player");
+        // TESObjectREFR::GetMarkerAtIndex (0x568500): the very spot the host's NPC took
+        FurnitureMark mark{};
+        if (index >= 30 || !reinterpret_cast<bool(__thiscall*)(TESObjectREFR*, int, FurnitureMark*)>(0x00568500)(seat,
+            index, &mark))
+            return fail("no such spot on it");
+        if (CurrentSeat(actor))
+            ReleaseSeat(actor);
+        if (reinterpret_cast<UsedFn>(kGetMarkerUsed)(seat, index, true) &&
+            (!FreeStaleSpots(seat) || reinterpret_cast<UsedFn>(kGetMarkerUsed)(seat, index, true)))
+            return fail("someone else sits there");
+        g_copySeat[actor->refID] = seat->refID;
+        g_copySpot[actor->refID] = {seat->refID, index};
+        // MiddleHighProcess::SetFurniture (0x915E50): getting up reads the spot from here
+        reinterpret_cast<void(__thiscall*)(void*, TESObjectREFR*, uint8_t, FurnitureMark*)>(0x00915E50)(process, seat,
+            index, &mark);
+        if (instant)
+        {
+            // Actor::PutActorInChairBedQuick (0x88D2F0), as a cell load does; last argument: a bed (TESFurniture 0x509420)
+            using PutFn = bool(__thiscall*)(TESObjectREFR*, TESObjectREFR*, FurnitureMark*, int, bool);
+            bool bed = reinterpret_cast<bool(__thiscall*)(TESForm*)>(0x00509420)(seat->baseForm);
+            if (reinterpret_cast<PutFn>(0x0088D2F0)(actor, seat, &mark, index, bed))
+                return true;
+            reinterpret_cast<MarkerFn>(kSetMarkerUsed)(seat, index, false);
+            return fail("no sit animation for it");
+        }
+        // MiddleHighProcess::SitOrSleep turns it to the spot and plays the entry; StepSit runs it until seated
+        return true;
+    }
+
+    void StepSit(TESObjectREFR* actor)
+    {
+        // a copy's own routine may not run SitOrSleep
+        auto* process = actor && IsActor(actor) ? static_cast<Actor*>(actor)->baseProcess : nullptr;
+        if (!process || process->processLevel > 1)
+            return;
+        auto* seat = *reinterpret_cast<TESObjectREFR**>(reinterpret_cast<uint8_t*>(process) + 0x140);
+        auto it = g_copySeat.find(actor->refID);
+        // not if its own routine already ran it this frame
+        auto stepped = g_sitSteppedAt.find(actor->refID);
+        if (stepped != g_sitSteppedAt.end() && GetTickCount() - stepped->second < 50)
+            return;
+        if (seat && it != g_copySeat.end() && it->second == seat->refID)
+            reinterpret_cast<bool(__thiscall*)(void*, TESObjectREFR*)>(kSitOrSleep)(process, actor);
+    }
+
+    void GetOutOfSeatNow(TESObjectREFR* actor)
+    {
+        if (actor && IsActor(actor) && SitState(actor))
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*)>(0x0088D640)(actor);   // Actor::GetOutofFurnitureQuick
+    }
+
+    void GetUpLikeHost(TESObjectREFR* actor)
+    {
+        if (!actor || !IsActor(actor) || !SitState(actor))
+            return;
+        // Actor::InitiateGetUpPackage; with no spot on record (0x7F at +0x144) it stands at once, so put it back first
+        auto* process = static_cast<Actor*>(actor)->baseProcess;
+        auto spot = g_copySpot.find(actor->refID);
+        TESObjectREFR* seat = CurrentSeat(actor);
+        if (!seat && spot != g_copySpot.end())
+            seat = LookupRef(spot->second.first);
+        if (process && process->processLevel <= 1 && reinterpret_cast<uint8_t*>(process)[0x144] == 0x7F && seat &&
+            spot != g_copySpot.end() && spot->second.first == seat->refID)
+        {
+            FurnitureMark mark{};
+            if (reinterpret_cast<bool(__thiscall*)(TESObjectREFR*, int, FurnitureMark*)>(0x00568500)(seat,
+                spot->second.second, &mark))
+            {
+                reinterpret_cast<void(__thiscall*)(void*, TESObjectREFR*, uint8_t, FurnitureMark*)>(0x00915E50)(process,
+                    seat, spot->second.second, &mark);
+                LOG_DEBUG("NPCs: %08X had no seat spot on record; put back for its get-up", actor->refID);
+            }
+        }
+        g_standingCopy = actor->refID;
+        auto** vtable = *reinterpret_cast<void***>(actor);
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*)>(vtable[0x106])(actor);
+        g_standingCopy = 0;
+    }
+
+    bool IsPersistentRef(const TESObjectREFR* ref)
+    {
+        return ref && (ref->flags & layout::kRefPersistent) && (ref->refID >> 24) != 0xFF;
+    }
+
     void Reset3D(TESObjectREFR* actor)
     {
         if (g_reset3D && actor)
             g_scripts->CallFunctionAlt(g_reset3D, actor, 0);
+    }
+
+    bool RerollTo(TESObjectREFR* actor, uint32_t pick)
+    {
+        TESForm* to = LookupForm(pick);
+        void* extra = IsActor(actor) ? const_cast<void*>(ExtraOf(actor, layout::kExtraLeveledCreature)) : nullptr;
+        if (!to || !extra || !actor->baseForm || to->typeID != actor->baseForm->typeID ||
+            (to->typeID != layout::kFormTypeNpc && to->typeID != layout::kFormTypeCreature))
+            return false;
+        bool shown = IsEnabled(actor);
+        if (shown)
+            SetEnabled(actor, false);
+        *reinterpret_cast<TESForm**>(static_cast<char*>(extra) + layout::kLeveledActorBase) = to;
+        actor->baseForm = static_cast<TESBoundObject*>(to);
+        if (shown)
+            SetEnabled(actor, true);
+        // rebuild the model from the new pick
+        if (g_update3D && Is3DLoaded(actor))
+            g_scripts->CallFunctionAlt(g_update3D, actor, 0);
+        return true;
+    }
+
+    bool HealLimbs(TESObjectREFR* actor)
+    {
+        NVSEArrayVarInterface::Element result;
+        return g_healLimbs && actor && g_scripts->CallFunction(g_healLimbs, actor, nullptr, &result, 0) &&
+            result.GetNumber() != 0;
+    }
+
+    bool HasLootPreview()
+    {
+        return g_jamLootRefresh != nullptr;
+    }
+
+    void RefreshLootPreview(TESObjectREFR* container)
+    {
+        if (g_jamLootRefresh && container && container == CrosshairRef() && Player())
+            g_scripts->CallFunctionAlt(g_jamLootRefresh, Player(), 0);
+    }
+
+    bool OffersRepair(TESObjectREFR* ref)
+    {
+        if (!ref || !IsActor(ref))
+            return false;
+        BaseInfo b = DescribeBase(ref);
+        TESForm* base = LookupForm(b.leveledActor ? b.leveledActor : b.base);
+        if (!base || (base->typeID != kFormType_TESNPC && base->typeID != kFormType_TESCreature))
+            return false;
+        constexpr uint32_t kServiceRepair = 0x00020000;
+        return (static_cast<TESActorBase*>(base)->ai.buySellsAndServices & kServiceRepair) != 0;
+    }
+
+    bool ShowRepair(TESObjectREFR* npc)
+    {
+        if (!g_repairMenu || !npc)
+            return false;
+        g_scripts->CallFunctionAlt(g_repairMenu, npc, 0);
+        return true;
+    }
+
+    bool ShowBarter(TESObjectREFR* merchant)
+    {
+        if (!g_barter || !merchant)
+            return false;
+        g_scripts->CallFunctionAlt(g_barter, merchant, 0);
+        return true;
+    }
+
+    // the game's own refresh after an inventory change (Interface_UpdateInventory 0x00704AF0: Pip-Boy
+    // inventory, barter or container menu, whichever is open)
+    void RefreshItemMenus()
+    {
+        reinterpret_cast<void(__cdecl*)()>(0x00704AF0)();
+    }
+
+    void PutAway(TESObjectREFR* actor)
+    {
+        if (actor)
+            SetEnabled(actor, false);
     }
     void CloseMenu()
     {
@@ -2732,8 +3889,11 @@ namespace game
     void SetEnabled(TESObjectREFR* ref, bool enabled)
     {
         Script* s = enabled ? g_enable : g_disable;
-        if (s && ref)
-            g_scripts->CallFunctionAlt(s, ref, 0);
+        if (!s || !ref)
+            return;
+        g_ownEnable = true;
+        g_scripts->CallFunctionAlt(s, ref, 0);
+        g_ownEnable = false;
     }
 
     bool IsEnabled(const TESObjectREFR* ref)
@@ -3014,6 +4174,17 @@ namespace game
         return ref->baseForm->typeID == kFormType_TESObjectCONT || (IsActor(ref) && IsDead(ref));
     }
 
+    bool StartingPosition(const TESObjectREFR* ref, float& x, float& y, float& z)
+    {
+        if (!ref || !g_startX || !g_startY || !g_startZ)
+            return false;
+        auto* r = const_cast<TESObjectREFR*>(ref);
+        x = Number(g_startX, r);
+        y = Number(g_startY, r);
+        z = Number(g_startZ, r);
+        return x != 0 || y != 0 || z != 0;
+    }
+
     TESObjectREFR* TopEnableParent(TESObjectREFR* ref)
     {
         TESObjectREFR* top = nullptr;
@@ -3143,7 +4314,13 @@ namespace game
             return out;
         for (const auto& e : elements)
             if (uint32_t id = e.GetFormID())
+            {
+                TESObjectREFR* ref = LookupRef(id);
+                if (ref && ref->baseForm && std::find(g_standInBases.begin(), g_standInBases.end(),
+                        ref->baseForm->refID) != g_standInBases.end())
+                    continue;
                 out.push_back(id);
+            }
         return out;
     }
 
@@ -3179,6 +4356,34 @@ namespace game
     }
 
     std::vector<uint32_t> Teammates() { return FormList(g_teammates, Player()); }
+
+    std::vector<uint32_t> ScriptedObjectsIn(uint32_t space, size_t max)
+    {
+        std::vector<uint32_t> out;
+        TESObjectREFR* player = Player();
+        const TESObjectCELL* cell = player ? player->parentCell : nullptr;
+        if (cell && space != (cell->worldSpace ? cell->worldSpace->refID : cell->refID))
+        {
+            cell = nullptr;
+            for (const TESObjectCELL* room : FarInteriorCells())
+                if (room->refID == space)
+                    cell = room;
+        }
+        if (!cell)
+            return out;
+        std::vector<std::pair<uint32_t, uint64_t>> vars;
+        for (auto* node = &cell->objectList.m_listHead; node && out.size() < max; node = node->next)
+        {
+            TESObjectREFR* ref = node->data;
+            if (!ref || !ref->baseForm || ref == player || IsActor(ref))
+                continue;
+            vars.clear();
+            ReadRefVars(ref, vars);
+            if (!vars.empty())
+                out.push_back(ref->refID);
+        }
+        return out;
+    }
 
     void SetPersistent(TESObjectREFR* ref, bool on)
     {
@@ -3217,6 +4422,16 @@ namespace game
     }
 
     uint32_t CurrentPackage(TESObjectREFR* ref) { return FormResult(g_currentPackage, ref); }
+
+    bool InScenePackage(TESObjectREFR* actor)
+    {
+        // TESPackage type (+0x20): 0x0F dialogue, 0x1C the conversation package StartConversation gives
+        TESForm* package = IsActor(actor) ? LookupForm(CurrentPackage(actor)) : nullptr;
+        if (!package || package->typeID != kFormType_TESPackage)
+            return false;
+        uint8_t type = At<uint8_t>(package, 0x20);
+        return type == 0x0F || type == 0x1C;
+    }
 
     bool InCombat(TESObjectREFR* ref) { return ref && Number(g_inCombat, ref) != 0; }
 
@@ -3396,7 +4611,7 @@ namespace game
             return info;
         info.base = ref->baseForm->refID;
         info.baseType = ref->baseForm->typeID;
-        if (!IsActor(ref) || (info.base >> 24) != 0xFF)
+        if (!IsActor(ref))
             return info;
         const void* extra = ExtraOf(ref, layout::kExtraLeveledCreature);
         if (!extra)
@@ -3609,8 +4824,172 @@ namespace game
         return made ? LookupRef(made->refID) : nullptr;
     }
 
-    void ForceTarget(TESObjectREFR* actor, TESObjectREFR* target)
+    namespace
     {
+        std::map<uint32_t, uint32_t> g_heldTargets;
+        SRWLOCK g_heldLock = SRWLOCK_INIT;
+        std::atomic<int> g_heldCount{0};
+        uint32_t HeldTargetOf(uint32_t actor)
+        {
+            if (g_heldCount.load(std::memory_order_relaxed) == 0)
+                return 0;
+            AcquireSRWLockShared(&g_heldLock);
+            auto it = g_heldTargets.find(actor);
+            uint32_t to = it == g_heldTargets.end() ? 0 : it->second;
+            ReleaseSRWLockShared(&g_heldLock);
+            return to;
+        }
+
+        constexpr uintptr_t kSelectActor = 0x00986C60;
+        constexpr uintptr_t kCombatGroupAddTarget = 0x00986410;
+        using AddTargetFn = bool(__thiscall*)(void*, TESObjectREFR*);
+        using SelectActorFn = TESObjectREFR*(__thiscall*)(void*, TESObjectREFR*);
+        TESObjectREFR* __fastcall SelectActorHook(void* group, void*, TESObjectREFR* actor)
+        {
+            TESObjectREFR* pick = reinterpret_cast<SelectActorFn>(kSelectActor)(group, actor);
+            if (!actor)
+                return pick;
+            uint32_t held = HeldTargetOf(actor->refID);
+            if (!held || (pick && pick->refID == held))
+                return pick;
+            TESObjectREFR* to = LookupRef(held);
+            if (to && to->parentCell == actor->parentCell && Is3DLoaded(to) && !IsDead(to))
+            {
+                reinterpret_cast<AddTargetFn>(kCombatGroupAddTarget)(group, to);
+                return to;
+            }
+            return pick;
+        }
+    }
+
+    namespace
+    {
+        // an NPC held to a friend's character is hostile to it (Actor::IsHostileTo 0x8B06D0); trampoline over the
+        // first 6 bytes (push ebp; mov ebp,esp; sub esp,24h)
+        constexpr uintptr_t kIsHostileTo = 0x008B06D0;
+        constexpr uint8_t kIsHostileToStart[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24};
+        using IsHostileToFn = bool(__thiscall*)(void*, TESObjectREFR*, int, int*, int);
+        IsHostileToFn g_isHostileToOriginal = nullptr;
+        bool __fastcall IsHostileToHook(TESObjectREFR* self, void*, TESObjectREFR* target, int force, int* relation,
+            int noForce)
+        {
+            if (self && target)
+            {
+                uint32_t held = HeldTargetOf(self->refID);
+                if (held && held == target->refID)
+                {
+                    if (relation)
+                        *relation = 1;
+                    return true;
+                }
+            }
+            return g_isHostileToOriginal(self, target, force, relation, noForce);
+        }
+
+        bool HookIsHostileTo()
+        {
+            auto* p = reinterpret_cast<uint8_t*>(kIsHostileTo);
+            if (std::memcmp(p, kIsHostileToStart, 6) != 0)
+            {
+                LOG_WARN("Threat: IsHostileTo doesn't start as expected (%02X %02X %02X); a friend's character isn't "
+                    "fought", p[0], p[1], p[2]);
+                return false;
+            }
+            auto* tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE));
+            if (!tramp)
+                return false;
+            std::memcpy(tramp, kIsHostileToStart, 6);
+            tramp[6] = 0xE9;
+            int32_t back = static_cast<int32_t>((kIsHostileTo + 6) - (reinterpret_cast<uintptr_t>(tramp) + 11));
+            std::memcpy(tramp + 7, &back, 4);
+            FlushInstructionCache(GetCurrentProcess(), tramp, 16);
+            g_isHostileToOriginal = reinterpret_cast<IsHostileToFn>(tramp);
+            DWORD old = 0;
+            if (!VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old))
+                return false;
+            p[0] = 0xE9;
+            int32_t to = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&IsHostileToHook) - (kIsHostileTo + 5));
+            std::memcpy(p + 1, &to, 4);
+            p[5] = 0x90;
+            VirtualProtect(p, 6, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), p, 6);
+            LOG_INFO("Threat: IsHostileTo hooked (an NPC held to a friend's character fights it)");
+            return true;
+        }
+    }
+
+    bool HookHeldTargets()
+    {
+        static bool s_done = false;
+        if (s_done)
+            return true;
+        s_done = true;
+        HookIsHostileTo();
+        auto callsPick = [](uintptr_t at) {
+            if (*reinterpret_cast<const uint8_t*>(at) != 0xE8)
+                return false;
+            int32_t rel;
+            std::memcpy(&rel, reinterpret_cast<const void*>(at + 1), 4);
+            return at + 5 + rel == kSelectActor;
+        };
+        std::vector<uintptr_t> sites;
+        for (uintptr_t at : {0x0097DF08u, 0x0097E6B7u, 0x0097F510u})
+            if (callsPick(at))
+                sites.push_back(at);
+        if (sites.size() != 3)
+        {
+            sites.clear();
+            for (uintptr_t at = 0x401000; at < 0x00FE0000 - 5; ++at)
+                if (callsPick(at))
+                    sites.push_back(at);
+            for (uintptr_t site : sites)
+                LOG_INFO("Threat: the combat target pick is called at %08X", static_cast<unsigned>(site));
+        }
+        if (sites.empty() || sites.size() > 3)
+        {
+            LOG_WARN("Threat: %zu calls to the combat target pick (expected 3); a friend's character isn't held as target",
+                sites.size());
+            return false;
+        }
+        for (uintptr_t site : sites)
+        {
+            auto* p = reinterpret_cast<uint8_t*>(site);
+            DWORD old = 0;
+            if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old))
+                return false;
+            int32_t ours = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&SelectActorHook) - (site + 5));
+            std::memcpy(p + 1, &ours, 4);
+            VirtualProtect(p, 5, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), p, 5);
+        }
+        LOG_INFO("Threat: the combat target pick hooked at %zu calls (a friend's character stays the target)", sites.size());
+        return true;
+    }
+
+    void ClearForcedTargets()
+    {
+        AcquireSRWLockExclusive(&g_heldLock);
+        g_heldTargets.clear();
+        g_heldCount = 0;
+        ReleaseSRWLockExclusive(&g_heldLock);
+    }
+
+    void ForceTarget(TESObjectREFR* actor, TESObjectREFR* target, bool restart)
+    {
+        if (actor)
+        {
+            AcquireSRWLockExclusive(&g_heldLock);
+            if (target && target != Player())
+                g_heldTargets[actor->refID] = target->refID;
+            else
+                g_heldTargets.erase(actor->refID);
+            g_heldCount = static_cast<int>(g_heldTargets.size());
+            ReleaseSRWLockExclusive(&g_heldLock);
+        }
+        coop::Pose me, at;
+        bool lock = !restart && actor && target && (target == Player() || (GetPose(Player(), me) && GetPose(actor, at) &&
+            me.space != at.space));
         if (g_compiled && g_forceTarget && actor)
             g_scripts->CallFunctionAlt(g_forceTarget, actor, 1, target);
     }
@@ -3631,6 +5010,43 @@ namespace game
             return 0;
         TESForm* idle = result.GetTESForm();
         return idle ? idle->refID : 0;
+    }
+
+    uint32_t ThirdPersonIdle(uint32_t idleId)
+    {
+        // a first-person idle (1stP_) is sent as its third-person twin (3rdP_), if there is one
+        TESForm* idle = idleId ? LookupForm(idleId) : nullptr;
+        auto fileOf = [](TESForm* f) -> std::string {
+            const char* path = f && f->typeID == kFormType_TESIdleForm ? static_cast<TESIdleForm*>(f)->anim.nifPath.m_data : nullptr;
+            std::string s = path ? path : "";
+            size_t slash = s.find_last_of("\\/");
+            if (slash != std::string::npos)
+                s = s.substr(slash + 1);
+            for (char& c : s)
+                c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            return s;
+        };
+        std::string file = fileOf(idle);
+        if (file.compare(0, 5, "1stp_") != 0)
+            return idleId;
+        static std::map<std::string, uint32_t> s_byFile;
+        if (s_byFile.empty())
+        {
+            auto* forms = *reinterpret_cast<NiTPointerMap<TESForm>**>(addr::kFormMap);
+            for (NiTPointerMap<TESForm>::Iterator it(forms); !it.Done(); it.Next())
+                if (TESForm* f = it.Get(); f && f->typeID == kFormType_TESIdleForm)
+                    s_byFile.emplace(fileOf(f), f->refID);
+            LOG_INFO("Idles: %zu idles by animation file", s_byFile.size());
+        }
+        auto twin = s_byFile.find("3rdp_" + file.substr(5));
+        if (twin == s_byFile.end())
+            twin = s_byFile.find(file.substr(5));
+        uint32_t found = twin != s_byFile.end() ? twin->second : 0;
+        static std::map<uint32_t, uint32_t> s_said;
+        if (s_said.emplace(idleId, found).second)
+            LOG_INFO("Idles: our first-person %s (%08X) shows as %08X on our character elsewhere", file.c_str(), idleId,
+                found);
+        return found;
     }
 
     bool PlayIdle(TESObjectREFR* ref, uint32_t idleId)
@@ -5027,10 +6443,53 @@ namespace game
         return hits;
     }
 
+    float Aggression(TESObjectREFR* actor)
+    {
+        return g_getAggression && IsActor(actor) ? Number(g_getAggression, actor) : -1;
+    }
+
+    void SetAggression(TESObjectREFR* actor, float value)
+    {
+        if (g_compiled && g_setAggression && IsActor(actor))
+            g_scripts->CallFunctionAlt(g_setAggression, actor, 1, FloatArg(value));
+    }
+
+    bool CanRaiseAlarm(TESObjectREFR* actor)
+    {
+        if (!IsActor(actor) || IsDead(actor) || !Is3DLoaded(actor) || LifeState(actor) != 0)
+            return false;
+        BaseProcess* process = static_cast<Actor*>(actor)->baseProcess;
+        return process && process->processLevel == 0;
+    }
+
+    void AssaultAlarm(TESObjectREFR* victim)
+    {
+        if (g_compiled && g_assault && CanRaiseAlarm(victim))
+            g_scripts->CallFunctionAlt(g_assault, victim, 0);
+    }
+
+    void StartCombatWith(TESObjectREFR* actor, TESObjectREFR* target)
+    {
+        if (g_compiled && g_sceneCombat && IsActor(actor) && IsActor(target) && !IsDead(actor))
+            g_scripts->CallFunctionAlt(g_sceneCombat, actor, 1, target);
+    }
+
     void ApplyHit(TESObjectREFR* target, TESObjectREFR* by, float damage)
     {
-        if (g_compiled && target && by)
-            g_scripts->CallFunctionAlt(g_hit, Player(), 3, target, by, FloatArg(damage));
+        if (!g_compiled || !target || !by)
+            return;
+        bool fighting = CombatTarget(target) != 0;
+        TESObjectREFR* player = Player();
+        coop::Pose me, at;
+        constexpr float kNear = 6000;
+        bool close = GetPose(player, me) && GetPose(target, at) && me.space == at.space &&
+            std::hypot(me.x - at.x, me.y - at.y) < kNear;
+        g_scripts->CallFunctionAlt(g_hit, player, 3, target, by, FloatArg(damage));
+        if (close && !fighting && CanRaiseAlarm(target) && g_assault)
+        {
+            g_scripts->CallFunctionAlt(g_assault, target, 0);
+            LOG_DEBUG("Combat: %08X raised an assault alarm: it fights the party (hit by %08X)", target->refID, by->refID);
+        }
     }
 
     namespace
@@ -5084,6 +6543,18 @@ namespace game
     {
         if (g_compiled && g_showMap && marker)
             g_scripts->CallFunctionAlt(g_showMap, Player(), 1, marker);
+    }
+
+    bool MarkerShown(const TESObjectREFR* marker)
+    {
+        const void* data = MarkerData(marker);
+        return data && (At<uint8_t>(data, layout::kMarkerFlags) & layout::kMarkerVisible);
+    }
+
+    void ShowMarker(TESObjectREFR* marker)
+    {
+        if (g_compiled && g_showMapOnly && marker)
+            g_scripts->CallFunctionAlt(g_showMapOnly, Player(), 1, marker);
     }
 
     TESForm* TeleporterItem()
@@ -5598,6 +7069,7 @@ namespace game
         const float width = std::clamp(look.width, 200.0f, 1200.0f);
         uint32_t lookKey = (look.alignRight ? 1u << 25 : 0) | (look.hudColor ? 1u << 24 : 0) | look.red << 16 |
             look.green << 8 | look.blue;
+        auto rightOf = [&](const coop::TalkLog::Shown& l) { return l.mine || look.alignRight; };
         int style = std::clamp(look.style, 0, 3);
         bool used[kTalkSlots] = {};
         const float units = *reinterpret_cast<const float*>(addr::kMenuUnitsPerPixel);
@@ -5634,14 +7106,15 @@ namespace game
             if (!text[slot] || at >= static_cast<size_t>(kTalkSlots))
                 continue;
             used[slot] = true;
-            if (s.id != l.id || s.look != lookKey)
+            uint32_t lineKey = lookKey | (rightOf(l) ? 1u << 26 : 0);
+            if (s.id != l.id || s.look != lineKey)
             {
                 g_scripts->CallFunction(g_talkText[slot], Player(), nullptr, nullptr, 7,
                     l.text.empty() ? " " : l.text.c_str(), FloatArg(look.hudColor ? 255.0f : -1.0f),
                     FloatArg(look.red), FloatArg(look.green), FloatArg(look.blue),
-                    FloatArg(look.alignRight ? kJustifyRight : kJustifyLeft), look.alignRight ? kRightLine : kLeftLine);
+                    FloatArg(rightOf(l) ? kJustifyRight : kJustifyLeft), rightOf(l) ? kRightLine : kLeftLine);
                 s.id = l.id;
-                s.look = lookKey;
+                s.look = lineKey;
             }
             ScaleTile(text[slot], scale);
             for (const void* edge : edges[slot])
@@ -5653,9 +7126,9 @@ namespace game
         coop::TalkLogCorner corner = look.place == 1 ?
             coop::PlaceTalkLog(look.xPercent, look.yPercent, screenWidth, screenHeight, width, total) :
             coop::PlaceTalkLogAboveHp(hpX, hpTop, screenWidth, screenHeight, width, total);
-        const float textX = look.alignRight ? corner.x + width : corner.x;
         const float lineWidth = width * kDividerPerWidth;
-        const float side[2] = {look.alignRight ? corner.x + width - lineWidth : corner.x, corner.x - kBarSide};
+        const float baseX = look.alignRight ? corner.x + width : corner.x;
+        const float baseSide[2] = {look.alignRight ? corner.x + width - lineWidth : corner.x, corner.x - kBarSide};
         float y = corner.y;
         count = 0;
         for (const coop::TalkLog::Shown& l : lines)
@@ -5666,6 +7139,8 @@ namespace game
                 continue;
             float height = heights[at];
             float alpha = kAlpha * l.alpha;
+            const float textX = rightOf(l) ? corner.x + width : corner.x;
+            const float side[2] = {rightOf(l) ? corner.x + width - lineWidth : corner.x, corner.x - kBarSide};
             const float place[7] = {y, width / scale, alpha, style == 1 || style == 2 ? alpha : 0,
                 style == 2 ? 2.0f : 1.0f, style == 1 ? 1.0f : style == 2 ? 2.0f : 0.0f, textX};
             float divider = y + height + look.gap / 2 - kTextLine * kUnderLetters * scale;
@@ -5679,9 +7154,9 @@ namespace game
             {
                 g_talkSlots[slot].id = 0;
                 float x = g_talkSlots[slot].place[6];
-                const float hidden[7] = {kTop, width, 0, 0, 1, 0, x < 0 ? textX : x};
+                const float hidden[7] = {kTop, width, 0, 0, 1, 0, x < 0 ? baseX : x};
                 const float hiddenBack[7] = {kTop, width, 0, kTop, 1, width, 0};
-                PlaceTalkSlot(slot, hidden, hiddenBack, side);
+                PlaceTalkSlot(slot, hidden, hiddenBack, baseSide);
             }
         s_showing = !lines.empty();
     }

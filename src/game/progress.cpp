@@ -123,6 +123,21 @@ namespace game
         }
         if (host && !relay.empty())
             coop.ShareTravelMarkers(relay);
+        std::vector<uint32_t> shownRelay;
+        for (uint32_t id : coop.TakeShownMarkers())
+        {
+            TESObjectREFR* marker = LookupRef(id);
+            if (!marker || std::find(m_mapMarkers.begin(), m_mapMarkers.end(), marker) == m_mapMarkers.end())
+                continue;
+            if (m_shownWatcher.Look(id))
+                shownRelay.push_back(id);
+            if (MarkerShown(marker))
+                continue;
+            ShowMarker(marker);
+            LOG_INFO("Progress: %08X %s is on the map now (someone else's story showed it)", id, MarkerName(marker).c_str());
+        }
+        if (host && !shownRelay.empty())
+            coop.ShareShownMarkers(shownRelay);
         if (unlocked == 1 && !lastName.empty())
             Notify(("Fast travel unlocked: " + lastName).c_str());
         else if (unlocked > 1)
@@ -135,6 +150,17 @@ namespace game
         {
             m_travelJoins = coop.Joins();
             m_travelWatcher.Forget();
+            m_shownWatcher.Forget();
+        }
+        std::vector<uint32_t> shown;
+        for (TESObjectREFR* marker : m_mapMarkers)
+            if (MarkerShown(marker) && !CanTravelTo(marker) && m_shownWatcher.Look(RefId(marker)))
+                shown.push_back(RefId(marker));
+        if (!shown.empty())
+        {
+            coop.ShareShownMarkers(shown);
+            LOG_INFO("Progress: told the %s about %zu places on our map we haven't found yet", host ? "friends" : "host",
+                shown.size());
         }
         std::vector<uint32_t> mine;
         for (TESObjectREFR* marker : m_mapMarkers)

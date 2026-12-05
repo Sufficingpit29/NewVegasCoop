@@ -33,6 +33,8 @@ namespace game
     TESForm* LookupForm(uint32_t formId);
     TESObjectREFR* LookupRef(uint32_t refId);
     uint32_t RefId(const TESObjectREFR* ref);
+    uintptr_t FacingAddress(uint32_t refId);
+    bool IsWorldSpace(uint32_t space);
     void SetCulled(TESObjectREFR* ref, bool culled);
     bool GetPose(const TESObjectREFR* ref, coop::Pose& out);
 
@@ -42,6 +44,10 @@ namespace game
     void LetGoOfGrab();
     int KnockedState(TESObjectREFR* ref);
     void KnockOver(TESObjectREFR* ref);
+    struct PushSeen { uint32_t ref; float x, y, z, force; };
+    void WatchPushes(TESObjectREFR* actor);   // its process's pushes are seen (TakePushes)
+    std::vector<PushSeen> TakePushes();
+    bool PushLike(TESObjectREFR* actor, float x, float y, float z, float force);
     void PlaceAt(TESObjectREFR* ref, float x, float y, float z);
     bool IsBlocking(TESObjectREFR* ref);
     void SetBlocking(TESObjectREFR* ref, bool block);
@@ -56,6 +62,7 @@ namespace game
     int RaiseSequencePriority(TESObjectREFR* ref, const char* part, uint8_t priority);
     int GroupByName(const char* name);
     void Stance(TESObjectREFR* ref, uint8_t& flags, int& sitting);
+    void NpcStance(TESObjectREFR* ref, uint8_t& flags, int& furniture);   // in any furniture: seat, bed, lean...
     std::vector<uint32_t> PlayerGear();
     std::vector<uint32_t> Gear(TESObjectREFR* ref, bool armourOnly);
     std::vector<net::WornItem> WornGear(TESObjectREFR* ref);
@@ -73,12 +80,14 @@ namespace game
     bool IsTeammate(TESObjectREFR* ref);
     std::vector<uint32_t> Teammates();
     void SetPersistent(TESObjectREFR* ref, bool on);
+    std::vector<uint32_t> ScriptedObjectsIn(uint32_t space, size_t max);
     bool IsWaiting(TESObjectREFR* ref);
     void SetWaiting(TESObjectREFR* ref, bool waiting);
     TESForm* FollowPackage(TESObjectREFR* target);
     void GivePackage(TESObjectREFR* ref, TESForm* package);
     void DropPackage(TESObjectREFR* ref);
     uint32_t CurrentPackage(TESObjectREFR* ref);
+    bool InScenePackage(TESObjectREFR* actor);
     bool InCombat(TESObjectREFR* ref);
     bool CompanionWheelOpen();
 
@@ -94,13 +103,26 @@ namespace game
         bool destroyed;
     };
     std::vector<ObjectChange> TakeObjectChanges();
+    std::vector<std::pair<uint32_t, uint32_t>> TakeOwnerChanges();
+    std::vector<std::tuple<uint32_t, uint32_t, int32_t>> TakeBodyTakes();
+    std::vector<uint32_t> TakeFriendKills();
+    std::vector<net::WorldCommand> TakeWorldCommands();
+    std::vector<net::WorldCommand> TakeFriendConversations();
+    void SetHostNearForSpawns(bool near_);
+    std::vector<net::WorldCommand> KnownWorldCommands();
+    bool RunWorldCommand(const net::WorldCommand& m, TESObjectREFR* friendPlayer = nullptr);
+    void SetOwner(TESObjectREFR* ref, uint32_t owner);
     bool IsDestroyed(const TESObjectREFR* ref);
     void SetDestroyedFlag(TESObjectREFR* ref, bool destroyed);
+    void SetScaleOf(TESObjectREFR* ref, float scale);
+    int RepairLeftGhosts(const std::vector<TESObjectREFR*>& actors);
     void ApplyPendingWeaponMods();
     bool PlayObjectGroup(TESObjectREFR* ref, uint16_t group, bool init);
     bool PlayLayerGroup(TESObjectREFR* ref, uint16_t group);
     const char* PlayableGroupName(uint16_t group);
     bool IsThirdPerson();
+    bool HasInventoryChanges(TESObjectREFR* ref);
+    void StockContainer(TESObjectREFR* ref);
     void SetFirstPerson(bool first);
     const void* Model(TESObjectREFR* ref);
     void DestructiblesNear(std::vector<TESObjectREFR*>& out, float range);
@@ -251,6 +273,8 @@ namespace game
     bool CanTravelTo(const TESObjectREFR* marker);
     std::string MarkerName(const TESObjectREFR* marker);
     void UnlockTravel(TESObjectREFR* marker);
+    bool MarkerShown(const TESObjectREFR* marker);   // on the map (found or not)
+    void ShowMarker(TESObjectREFR* marker);           // on the map, no fast travel yet
     TESForm* TeleporterItem();
     int ItemCount(TESObjectREFR* ref, TESForm* item);
     void SetRefMapMarker(TESObjectREFR* ref, bool on);
@@ -265,6 +289,7 @@ namespace game
     uint8_t PlayerDisabledControls();
     TESObjectREFR* SitInNearestChair(TESObjectREFR* actor);
     uint32_t PlayedIdle(TESObjectREFR* ref);
+    uint32_t ThirdPersonIdle(uint32_t idleId);   // a first-person idle's third-person twin (0: none)
     bool PlayIdle(TESObjectREFR* ref, uint32_t idleId);
     void PlayNpcAttack(TESObjectREFR* ref, uint8_t shots);
     void ReleaseNpcThrow(TESObjectREFR* ref);
@@ -312,6 +337,12 @@ namespace game
     bool IsCreatureType(TESObjectREFR* ref, int type);
     bool GlobalNumber(uint32_t global, float& value);
     bool SetGlobalNumber(uint32_t global, float value);
+    // friend: quest variables and globals our object scripts set go to `send` (empty: off); host: one applied
+    bool HookFriendWrites();
+    bool HookCopyWeapons();
+    uint32_t CopyWeaponsRefused();
+    void SetFriendWrites(std::function<void(uint32_t form, uint16_t var, float value)> send);
+    bool ApplyFriendWrite(uint32_t form, uint16_t var, float value);
     void LevelUpNote(int action);
     bool InMenu();
     bool IsKeyPressed(int key);
@@ -409,6 +440,10 @@ namespace game
     void SetDoorLocked(TESObjectREFR* ref, bool locked, int level);
 
     void ContainersNear(std::vector<TESObjectREFR*>& out, float range, bool alsoFarInteriors = false);
+    void TerminalsNear(std::vector<TESObjectREFR*>& out, float range, bool alsoFarInteriors = false);
+    bool ReadTerminal(TESObjectREFR* ref, net::TerminalState& out);
+    void WriteTerminal(TESObjectREFR* ref, const net::TerminalState& state);
+    void ActorsNear(std::vector<TESObjectREFR*>& out, float range);
     void MinesNear(std::vector<TESObjectREFR*>& out, float range);
     int MineState(const TESObjectREFR* ref);
     bool TurnOffMine(TESObjectREFR* mine);
@@ -466,10 +501,14 @@ namespace game
         float delay = 0;
         std::vector<uint8_t> done;
         std::vector<std::pair<uint32_t, uint32_t>> objectives;
+        std::vector<std::pair<uint32_t, uint64_t>> vars;
     };
     void ReadQuests(std::vector<QuestInfo>& out, bool all);
     bool ReadQuest(uint32_t id, QuestInfo& out);
     void SetQuestFlags(uint32_t id, uint8_t flags);
+    void ForEachGlobal(const std::function<void(uint32_t, const char*, bool, float)>& fn);
+    void ReadRefVars(TESObjectREFR* ref, std::vector<std::pair<uint32_t, uint64_t>>& out);
+    void WriteRefVars(TESObjectREFR* ref, const std::vector<std::pair<uint32_t, uint64_t>>& vars);
     void SetQuestStageDone(uint32_t id, uint8_t stage, bool done);
     void SetQuestObjective(uint32_t id, uint32_t objective, uint32_t status);
     uint32_t TrackedQuest();
@@ -489,7 +528,29 @@ namespace game
     void WriteReputation(uint32_t form, float fame, float infamy);
     void ChangeReputation(uint32_t form, float fame, float infamy);
     void CloseMenu();
+    void PutAway(TESObjectREFR* actor);
+    void RefreshItemMenus();
+    bool IsMerchant(TESObjectREFR* ref);
+    bool ShowBarter(TESObjectREFR* merchant);
+    bool OffersRepair(TESObjectREFR* ref);
+    void RefreshLootPreview(TESObjectREFR* container);
+    bool HasLootPreview();
+    bool HealLimbs(TESObjectREFR* actor);
     void Reset3D(TESObjectREFR* actor);
+    // a leveled actor takes the host's pick in place (same reference)
+    bool RerollTo(TESObjectREFR* actor, uint32_t pick);
+    bool IsPersistentRef(const TESObjectREFR* ref);
+    TESObjectREFR* CurrentSeat(TESObjectREFR* actor);
+    struct SeatState { uint32_t seat = 0; uint8_t index = 0x7F; uint8_t phase = 0; };   // phase: net::NpcSeat's
+    SeatState ReadSeat(TESObjectREFR* actor);
+    bool SitLikeHost(TESObjectREFR* actor, TESObjectREFR* seat, uint8_t index, bool instant, const char** why);
+    void GetUpLikeHost(TESObjectREFR* actor);
+    void StepSit(TESObjectREFR* actor);
+    void GetOutOfSeatNow(TESObjectREFR* actor);
+    void SetCopySeat(TESObjectREFR* actor, uint32_t seat, bool held);
+    void SeatCounts(uint32_t& sitsRefused, uint32_t& getUpsRefused);
+    bool ReleaseSeat(TESObjectREFR* actor);
+    bool ShowRepair(TESObjectREFR* npc);
     TESObjectREFR* DialoguePartner();
     struct Spoken
     {
@@ -564,6 +625,7 @@ namespace game
     WorldItem ReadWorldItem(TESObjectREFR* ref);
     bool IsThere(const WorldItem& item);
     TESObjectREFR* TopEnableParent(TESObjectREFR* ref);
+    bool StartingPosition(const TESObjectREFR* ref, float& x, float& y, float& z);
     struct Condition { uint8_t health = net::kNoCondition; uint8_t mods = 0; };
     Condition ItemCondition(TESObjectREFR* ref);
     TESObjectREFR* PlaceItem(uint32_t base, int count, float x, float y, float z, uint8_t health = net::kNoCondition,
@@ -575,7 +637,18 @@ namespace game
     std::vector<Hit> TakeHits();
     void ApplyHit(TESObjectREFR* target, TESObjectREFR* by, float damage);
     uint32_t CombatTarget(TESObjectREFR* actor);
-    void ForceTarget(TESObjectREFR* actor, TESObjectREFR* target);
+    void ForceTarget(TESObjectREFR* actor, TESObjectREFR* target, bool restart = false);
+    void ClearForcedTargets();
+    void StartCombatWith(TESObjectREFR* actor, TESObjectREFR* target);
+    void SetCopyBodyTurns(TESObjectREFR* actor, bool copy);
+    void ResetCopyTurns();
+    void SetPuppetTurns(uint32_t refId, bool ours);
+    bool HookCopyTurning();
+    bool HookHeldTargets();
+    float Aggression(TESObjectREFR* actor);
+    void SetAggression(TESObjectREFR* actor, float value);
+    bool CanRaiseAlarm(TESObjectREFR* actor);
+    void AssaultAlarm(TESObjectREFR* victim);
     bool IsGeneric(TESObjectREFR* actor);
     TESObjectREFR* PlaceExtraEnemy(TESObjectREFR* like, TESObjectREFR* target);
     int ThinAmmo(TESObjectREFR* body, int keptPercent);

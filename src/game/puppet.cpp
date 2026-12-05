@@ -5,6 +5,7 @@
 #include "coop/clock.h"
 #include "dev/inspect_text.h"
 #include "game/game.h"
+#include "game/inspector.h"
 #include "game/mover.h"
 #include "log.h"
 
@@ -23,6 +24,9 @@ namespace game
         constexpr uint32_t kWeaponRetryBackoffMs = 5000;
         constexpr float kPutBackDistance = 200;
         constexpr float kTurnAtLeast = 0.01f;
+        constexpr float kEaseTurnPerSecond = 4.0f;   // radians, about 230 degrees a second
+        constexpr float kEaseMovePerSecond = 180.0f;
+        constexpr float kEaseCatchUp = 3.0f;   // per second, of the distance off
         constexpr uint32_t kPutBackPauseMs = 300;
         constexpr int kSpeedMultStep = 5;
         constexpr uint32_t kSpeedEveryMs = 150;
@@ -105,7 +109,7 @@ namespace game
 
         const coop::Pose& doing = latest && latest->space == at.space ? *latest : want;
         uint32_t theirs = (doing.moves & kCopiedFlags) | ((doing.flags & coop::Pose::kSneaking) ? coop::moves::kSneaking : 0);
-        coop::Steer::Input in{at.x, at.y, want.x, want.y, m_wantVx, m_wantVy, want.heading, theirs};
+        coop::Steer::Input in{at.x, at.y, want.x, want.y, m_wantVx, m_wantVy, want.heading, theirs, !m_isPlayer};
         uint32_t flags = m_steer.Flags(in);
         if (m_isPlayer && m_bodyFree && !m_steer.Moving())
         {
@@ -293,6 +297,15 @@ namespace game
             m_bodyFree = free;
             face = m_body;
         }
+        if (static_cast<int32_t>(m_easeTurnsUntil - now) > 0)
+        {
+            // back from a seat's own moves: turn at a turning pace
+            float step = kEaseTurnPerSecond * (std::min)(0.1f, (now - m_lastTurnAt) / 1000.0f);
+            float d = AngleDiff(face, at.heading);
+            if (std::fabs(d) > step)
+                face = at.heading + std::copysign(step, d);
+        }
+        m_lastTurnAt = now;
         if (std::fabs(AngleDiff(at.heading, face)) > kTurnAtLeast)
             Turn(actor, face);
 
@@ -305,7 +318,9 @@ namespace game
         int sitting = 0;
         Stance(actor, stance, sitting);
         bool own = LifeState(actor) != 0 || IsKnockedOut(actor) || sitting != 0;
+        float sincePlaced = (std::min)(0.05f, (now - m_lastPlacedAt) / 1000.0f);
         if (!own)
+            m_lastPlacedAt = now;
         if (!own)
         {
             if (error > kPutBackDistance * 3)
@@ -322,11 +337,36 @@ namespace game
                 float dz = want.z - at.z;
                 if (error > 0.5f || std::fabs(dz) > 2.0f)
                 {
+                    float x = want.x, y = want.y;
+                    float step = (kEaseMovePerSecond + error * kEaseCatchUp) * sincePlaced;   // faster the further off
+                    if (static_cast<int32_t>(m_easeTurnsUntil - now) > 0)
+                        m_easing = true;
+                    if (m_easing && error <= step)
+                        m_easing = false;
+                    if (m_easing)
+                    {
+                        // back from its own moves (a seat, a fall): walk onto the path
+                        x = at.x + (want.x - at.x) * step / error;
+                        y = at.y + (want.y - at.y) * step / error;
+                    }
+                    PlaceAt(actor, x, y, want.z);
                     ++m_placed;
                 }
             }
         }
         LogStats(now);
+    }
+
+    void Puppet::ClearGear(TESObjectREFR* actor)
+    {
+        for (uint32_t id : m_worn)
+            RemoveItem(actor, id);
+        m_worn.clear();
+        if (m_weaponOut)
+        {
+            SetWeaponOut(actor, false);
+            m_weaponOut = false;
+        }
     }
 
     void Puppet::SetGear(TESObjectREFR* actor, const std::vector<uint32_t>& gear)
@@ -417,6 +457,7 @@ namespace game
         }
         if (want != m_weaponOut)
         {
+            m_weaponRetries = 0;
             m_weaponOut = want;
             if (want && InScriptAnimation(actor))
                 StopIdle(actor);
@@ -430,12 +471,35 @@ namespace game
             return;
         m_nextWeaponCheck = now + kWeaponCheckEveryMs;
         bool out = (StanceFlags(actor) & coop::Pose::kWeaponOut) != 0;
+        if (out == want)
+        {
+            m_weaponRetries = 0;
+            m_weaponTransitionSince = 0;
+        }
+        if (out != want)
+        {
+            int action = AnimAction(actor);
+            if (action == 0 || action == 1)
+            {
+                if (!m_weaponTransitionSince)
+                    m_weaponTransitionSince = now ? now : 1;
+                if (now - m_weaponTransitionSince < 3000)
+                    return;
+            }
+            m_weaponTransitionSince = 0;
+        }
         if (out != want)
         {
             uint32_t ai = 0;
             AiStateBits(actor, ai);
-            LOG_INFO("%s: its weapon is %s but should be %s; telling it again (action %d, idle %08X, AI bits %u)",
-                m_who.c_str(), out ? "out" : "away", want ? "out" : "away", AnimAction(actor), PlayedIdle(actor), ai);
+            ++m_weaponRetries;
+            if (m_weaponRetries <= kWeaponRetriesBeforeBackoff)
+                LOG_INFO("%s: its weapon is %s but should be %s; telling it again (action %d, idle %08X, AI bits %u)",
+                    m_who.c_str(), out ? "out" : "away", want ? "out" : "away", AnimAction(actor), PlayedIdle(actor),
+                    ai);
+            if (m_weaponBackoff && m_weaponRetries == kWeaponRetriesBeforeBackoff)
+                LOG_INFO("%s: its own AI keeps changing its weapon; asking only every %u s from now", m_who.c_str(),
+                    kWeaponRetryBackoffMs / 1000);
             if (want && InScriptAnimation(actor))
                 StopIdle(actor);
             SetAlert(actor, want);
@@ -499,8 +563,31 @@ namespace game
         if (IsBlocking(actor))
             SetBlocking(actor, false);
     }
+
+    void Puppet::ShowIdle(TESObjectREFR* actor, uint32_t idle, uint32_t now)
+    {
+        // the special idle its player plays; none: back to standing
+        if (!actor)
+            return;
+        if (idle != m_idleShown)
+        {
+            m_idleShown = idle;
+            m_idleAt = now;
+            if (idle)
+                PlayIdle(actor, idle);
+            else
+                ResetAnimation(actor, 3);
+        }
+        else if (idle && PlayingIdle(actor) != idle && now - m_idleAt > 300)
+        {
+            m_idleAt = now;   // ours ended early: again
+            PlayIdle(actor, idle);
+        }
+    }
+
     void Puppet::StopOwnIdles(TESObjectREFR* actor, uint32_t now)
     {
+        if (m_idleShown || !coop::IsDue(now, m_nextIdleCheck))
             return;
         m_nextIdleCheck = now + 250;
         if (PlaysSequence(actor, "idleanims") && !PlaysSequence(actor, "pipboy"))

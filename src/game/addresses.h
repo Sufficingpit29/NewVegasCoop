@@ -458,6 +458,7 @@ namespace game::layout
     constexpr uint32_t kMarkerName = 0x04;
     constexpr uint32_t kMarkerFlags = 0x0C;
     constexpr uint8_t kMarkerCanTravel = 2;
+    constexpr uint8_t kMarkerVisible = 1;
     constexpr uint32_t kDataHandlerQuests = 0x118;
     constexpr uint32_t kQuestFlags = 0x3C;
     constexpr uint32_t kQuestDelay = 0x40;
