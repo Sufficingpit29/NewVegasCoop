@@ -39,6 +39,8 @@
 #include "game/perk_menu.h"
 #include "game/remove_all_items.h"
 #include "game/inspector.h"
+#include "game/ragdoll.h"
+#include "game/puppet.h"
 #include "game/mirror.h"
 #include "game/mover.h"
 #include "game/companions.h"
@@ -2409,10 +2411,14 @@ namespace
         if (g_coop.GetRole() == coop::Role::Host)
             KillFriendsKills(now);
         if (g_coop.GetRole() == coop::Role::Host)
+        {
             g_npcs.Share(g_coop, now, me, g_standIns);
+            g_npcs.UpdateBodies(g_coop, me, now);
+        }
         else if (g_coop.InGame())
         {
             g_npcs.Update(g_coop, now, me, g_standIns);
+            g_npcs.UpdateBodies(g_coop, me, now);
             g_npcs.CheckDesyncs(g_coop, now, me);
             for (const net::NpcAttack& attack : g_coop.TakeNpcAttacks())
                 g_npcs.Attack(attack.ref, attack.shots, attack.reload, attack.release);
@@ -2434,7 +2440,14 @@ namespace
         g_partClock.Done(kPartDoors);
         g_containers.Update(g_coop, now, g_npcs);
         g_partClock.Done(kPartContainers);
-        g_items.Update(g_coop, now);
+        {
+            static uint32_t s_itemsHeldUntil = 0;
+            if (g_hasTravel || game::InLoadingScreen())
+                s_itemsHeldUntil = now + 2000;
+            if (static_cast<int32_t>(now - s_itemsHeldUntil) >= 0)
+                g_items.Update(g_coop, now);
+        }
+        game::ApplyPendingWeaponMods();
         g_partClock.Done(kPartItems);
         g_quests.Update(g_coop, now);
         g_objects.Update(g_coop, now);

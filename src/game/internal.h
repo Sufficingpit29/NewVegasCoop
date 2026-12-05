@@ -195,6 +195,7 @@ namespace game
     extern Script* g_disableControl;
     extern Script* g_loadingScreen;
     extern Script* g_aiState;
+    extern Script* g_knockOver;
     extern Script* g_print;
     extern Script* g_openState;
     extern Script* g_setOpen;
