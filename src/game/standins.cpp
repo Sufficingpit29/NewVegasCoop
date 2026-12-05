@@ -27,6 +27,17 @@ namespace game
         constexpr uint32_t kBringEveryMs = 1000;
     }
 
+    bool StandIns::Shown(uint8_t playerId) const
+    {
+        auto e = m_entries.find(playerId);
+        return e != m_entries.end() && e->second.ref && !e->second.farHidden && !e->second.elsewhere;
+    }
+
+    namespace
+    {
+        constexpr uint32_t kRedressEveryMs = 600000;
+    }
+
     void StandIns::Update(const coop::Coop& coop, uint32_t now, const coop::Pose& myPose, bool cutscene)
     {
         const auto& remotes = coop.Remotes();
@@ -159,7 +170,11 @@ namespace game
                     if (!ApplyLooks(e.ref, looks->second, &remade))
                         LOG_WARN("Looks: couldn't make %s's character look like them", remote.name.c_str());
                     else if (remade)
+                    {
                         e.face.Made(reinterpret_cast<uintptr_t>(FaceNode(e.ref)), now);
+                        if (!e.redressedAt || now - e.redressedAt > kRedressEveryMs)
+                            e.redressAt = (now + 3000) ? now + 3000 : 1;
+                    }
                 }
             }
             if (e.face.TimeToLook(now))
@@ -171,6 +186,19 @@ namespace game
                     e.face.Made(head, now);
                     LOG_INFO("Looks: %s's character's face given its skin tone (the game made its head again: %08X)",
                         remote.name.c_str(), static_cast<uint32_t>(head));
+                    if (!e.redressedAt || now - e.redressedAt > kRedressEveryMs)
+                        e.redressAt = (now + 3000) ? now + 3000 : 1;
+                }
+            }
+            if (e.redressAt && coop::IsDue(now, e.redressAt))
+            {
+                e.redressAt = 0;
+                e.redressedAt = now ? now : 1;
+                if (e.hasGear)
+                {
+                    e.puppet.ClearGear(e.ref);
+                    e.hasGear = false;
+                    LOG_INFO("Looks: %s's character dressed again after its new head", remote.name.c_str());
                 }
             }
 
@@ -281,6 +309,7 @@ namespace game
             coop::Pose target = pose;
             coop::Pose latest;
             e.puppet.Update(e.ref, target, now, remote.motion.Newest(latest) ? &latest : nullptr);
+            e.puppet.ShowIdle(e.ref, remote.idle, now);
             SetPitch(e.ref, pose.pitch);
             if ((remote.crippled != e.crippledShown || coop::IsDue(now, e.nextCrippledAt)) && !InLoadingScreen() &&
                 Is3DLoaded(e.ref))
@@ -315,6 +344,7 @@ namespace game
             return false;
         }
         e.refId = RefId(e.ref);
+        SetPuppetTurns(e.refId, true);
         LOG_INFO("Created %s's character (ref %08X)", remote.name.c_str(), e.refId);
         e.puppet.Start(remote.name + "'s character", kStatsEveryMs);
         e.puppet.SetPlayer(true);
@@ -340,6 +370,8 @@ namespace game
 
     void StandIns::Forget()
     {
+        for (auto& [_, e] : m_entries)
+            SetPuppetTurns(e.refId, false);
         m_entries.clear();
     }
 

@@ -20,8 +20,11 @@ namespace game
         void SetPlayer(bool player) { m_isPlayer = player; }
         void SetWeaponBackoff(bool on) { m_weaponBackoff = on; }
         void Release(TESObjectREFR* actor);
+        void EaseTurns(uint32_t until, uint32_t now) { m_easeTurnsUntil = until; m_lastTurnAt = m_lastPlacedAt = now; }
+        void ShowIdle(TESObjectREFR* actor, uint32_t idle, uint32_t now);
         void Update(TESObjectREFR* actor, const coop::Pose& want, uint32_t now, const coop::Pose* latest = nullptr);
         void SetGear(TESObjectREFR* actor, const std::vector<uint32_t>& gear);
+        void ClearGear(TESObjectREFR* actor);
         void Attack(TESObjectREFR* actor, uint8_t shots, bool release = false, bool reload = false);
 
     private:
@@ -43,6 +46,9 @@ namespace game
         bool m_isPlayer = false;
         bool m_bodySet = false;
         float m_body = 0, m_lookWas = 0;
+        uint32_t m_easeTurnsUntil = 0, m_lastTurnAt = 0, m_lastPlacedAt = 0;
+        bool m_easing = false;
+        uint32_t m_idleShown = 0, m_idleAt = 0;   // the special animation its player plays, since when
         uint32_t m_lookMovedAt = 0, m_bodyAt = 0;
         bool m_bodyFree = false;
         uint32_t m_bodyTurnUntil = 0, m_bodyTurnFlag = 0;
@@ -66,6 +72,7 @@ namespace game
         uint8_t m_pendingShots = 0;
         uint32_t m_weaponRetries = 0;
         bool m_weaponBackoff = true;
+        uint32_t m_weaponTransitionSince = 0;
         coop::Pose m_lastGood{};
         bool m_hasLastGood = false;
         uint32_t m_badWants = 0, m_badSelf = 0;

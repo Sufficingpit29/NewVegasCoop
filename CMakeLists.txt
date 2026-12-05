@@ -93,6 +93,7 @@ add_library(NVCoop SHARED
     src/game/far_interior.cpp
     src/game/npc_takes.cpp
     src/game/doors.cpp
+    src/game/quest_items.cpp
     src/game/objects.cpp
     src/game/terminals.cpp
     src/game/activations.cpp

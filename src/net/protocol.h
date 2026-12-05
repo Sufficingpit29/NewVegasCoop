@@ -104,7 +104,19 @@ namespace net
         ItemGrab = 103,
         NpcPose = 104,
         NpcLimbs = 105,
+        RefVars = 107,
+        GlobalStates = 108,
+        NpcSeat = 111,
+        RefOwner = 112,
+        WorldCommand = 113,
+        TerminalState = 114,
+        QuestItems = 116,
         PlayersCollide = 117,
+        ShownMarkers = 118,
+        NpcPush = 119,
+        PlayerIdle = 120,
+        PlaceRun = 121,
+        FriendVarWrite = 122,
         MineChange = 63,
         ModsMatch = 48,
         NpcSpotAsk = 80,
@@ -515,6 +527,7 @@ namespace net
     constexpr size_t kMaxQuestsPerMessage = 32;
     constexpr size_t kMaxQuestStages = 255;
     constexpr size_t kMaxQuestObjectives = 255;
+    constexpr size_t kMaxQuestVars = 255;
     struct QuestObjective
     {
         uint32_t id = 0;
@@ -528,10 +541,11 @@ namespace net
         uint8_t stage = 0;
         std::vector<uint8_t> done;
         std::vector<QuestObjective> objectives;
+        std::vector<std::pair<uint32_t, uint64_t>> vars;
         bool operator==(const QuestState& o) const
         {
             return quest == o.quest && flags == o.flags && stage == o.stage && done == o.done &&
-                objectives == o.objectives;
+                objectives == o.objectives && vars == o.vars;
         }
     };
     struct QuestStates
@@ -727,6 +741,9 @@ namespace net
     constexpr size_t kMaxMarkersPerMessage = 200;
     Bytes EncodeTravelMarkers(const std::vector<uint32_t>& refs);
     bool DecodeTravelMarkers(Reader& r, std::vector<uint32_t>& refs);
+    // map markers revealed by the story (on the map, not yet found: no fast travel)
+    Bytes EncodeShownMarkers(const std::vector<uint32_t>& refs);
+    bool DecodeShownMarkers(Reader& r, std::vector<uint32_t>& refs);
     struct TalkState
     {
         uint8_t playerId = 0;
@@ -1015,6 +1032,108 @@ namespace net
     };
     Bytes Encode(const NpcLimbs& m);
     bool Decode(Reader& r, NpcLimbs& m);
+    struct RefVars
+    {
+        uint32_t ref = 0;
+        std::vector<std::pair<uint32_t, uint64_t>> vars;
+    };
+    Bytes Encode(const RefVars& m);
+    bool Decode(Reader& r, RefVars& m);
+    constexpr size_t kMaxGlobalsPerMessage = 200;
+    struct GlobalStates
+    {
+        std::vector<std::pair<uint32_t, float>> values;
+    };
+    Bytes Encode(const GlobalStates& m);
+    bool Decode(Reader& r, GlobalStates& m);
+    // a push that throws an actor over (BaseProcess::PushActorAway): from where, how hard
+    struct NpcPush
+    {
+        uint32_t ref = 0;
+        float x = 0, y = 0, z = 0;
+        float force = 0;
+    };
+    Bytes Encode(const NpcPush& m);
+    bool Decode(Reader& r, NpcPush& m);
+    // the special idle a player's character plays (0: none)
+    struct PlayerIdle
+    {
+        uint8_t playerId = 0;
+        uint32_t idle = 0;
+    };
+    Bytes Encode(const PlayerIdle& m);
+    bool Decode(Reader& r, PlayerIdle& m);
+    // whether the host's game runs the place a friend is in
+    struct PlaceRun
+    {
+        bool runs = false;
+    };
+    Bytes Encode(const PlaceRun& m);
+    bool Decode(Reader& r, PlaceRun& m);
+    // a quest variable (form: the quest) or a global (var kGlobalVar) a friend's object script set where the host's
+    // game doesn't run the place
+    struct FriendVarWrite
+    {
+        static constexpr uint16_t kGlobalVar = 0xFFFF;
+        uint32_t form = 0;
+        uint16_t var = 0;
+        float value = 0;
+    };
+    Bytes Encode(const FriendVarWrite& m);
+    bool Decode(Reader& r, FriendVarWrite& m);
+    // the host's NPC's seat or bed, the spot on it, and how far in it is
+    struct NpcSeat
+    {
+        enum : uint8_t { kNone = 0, kSittingDown = 1, kSeated = 2, kGettingUp = 3 };
+        uint32_t ref = 0;
+        uint32_t seat = 0;
+        uint8_t index = 0x7F;
+        uint8_t phase = kNone;
+    };
+    Bytes Encode(const NpcSeat& m);
+    bool Decode(Reader& r, NpcSeat& m);
+    struct RefOwner
+    {
+        uint32_t ref = 0;
+        uint32_t owner = 0;
+    };
+    Bytes Encode(const RefOwner& m);
+    bool Decode(Reader& r, RefOwner& m);
+    enum class WorldCommandKind : uint8_t { SetEnemy = 1, SetAlly = 2, AddFormToFormList = 3, StartConversation = 4,
+        Say = 5, SayTo = 6, AddScriptPackage = 7, EvaluatePackage = 8, StartCombat = 9, PlaceAtMe = 10,
+        SetRestrained = 11, SetUnconscious = 12, Resurrect = 13, PlayGroup = 14, SetDestroyed = 15, KnockOver = 16,
+        SetScale = 17 };
+    constexpr uint32_t kPlayerTarget = 0x14;
+    inline bool FriendMaySend(WorldCommandKind k) { return k >= WorldCommandKind::StartConversation; }
+    inline bool HostPassesOn(WorldCommandKind k)
+    {
+        return k == WorldCommandKind::StartConversation || k == WorldCommandKind::Say || k == WorldCommandKind::SayTo ||
+            k == WorldCommandKind::SetScale;
+    }
+    struct WorldCommand
+    {
+        WorldCommandKind kind = WorldCommandKind::SetEnemy;
+        uint32_t a = 0, b = 0;
+        int32_t c = 0, d = 0;
+    };
+    Bytes Encode(const WorldCommand& m);
+    bool Decode(Reader& r, WorldCommand& m);
+    struct TerminalState
+    {
+        uint32_t ref = 0;
+        uint8_t state = 0;
+        int8_t lock = -1;
+        bool operator==(const TerminalState& o) const { return ref == o.ref && state == o.state && lock == o.lock; }
+        bool operator!=(const TerminalState& o) const { return !(*this == o); }
+    };
+    Bytes Encode(const TerminalState& m);
+    bool Decode(Reader& r, TerminalState& m);
+    struct QuestItems
+    {
+        std::vector<std::pair<uint32_t, uint16_t>> items;
+    };
+    Bytes Encode(const QuestItems& m);
+    bool Decode(Reader& r, QuestItems& m);
     Bytes EncodeItemRefund(const ItemCount& m);
     bool DecodeItemRefund(Reader& r, ItemCount& m);
 }

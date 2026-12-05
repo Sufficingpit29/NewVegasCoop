@@ -506,6 +506,11 @@ namespace game
         return info ? static_cast<const TESForm*>(info)->refID : 0;
     }
 
+    bool TopicInfoSayOnce(const void* info)
+    {
+        return info && (static_cast<const uint8_t*>(info)[0x25] & 4) != 0;   // TESTopicInfo flags1
+    }
+
     std::string TopicInfoPrompt(const void* info)
     {
         const char* text = info ? static_cast<const TESTopicInfo*>(info)->prompt.m_data : nullptr;

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +19,13 @@ namespace game
         void Update(coop::Coop& coop, uint32_t now);
         void Stop();
         void Forget() { m_switched.clear(); }
+        // a friend's script wrote to this quest or global: tell them what it is here at the next look, even if our own
+        // scripts have already set it back
+        void FriendWrote(uint32_t form)
+        {
+            m_friendWrote.insert(form);
+            m_globalsSent.erase(form);
+        }
 
     private:
         void Host(coop::Coop& coop, uint32_t now);
@@ -25,10 +33,16 @@ namespace game
         std::vector<std::string> m_loadOrder;
         const std::vector<std::string>* m_questMods = nullptr;
         std::vector<std::pair<uint32_t, uint32_t>> m_prints;
+        std::set<uint32_t> m_friendWrote;
         uint32_t m_joins = 0;
         size_t m_resendAt = 0;
         uint32_t m_nextLook = 0;
         void Enables(coop::Coop& coop, uint32_t now, bool host);
+        void Globals(coop::Coop& coop, uint32_t now, bool host);
+        std::map<uint32_t, float> m_globalsSent;
+        uint32_t m_globalJoins = 0, m_nextGlobals = 0;
+        size_t m_globalResendAt = 0;
+        uint32_t m_globalsOut = 0, m_globalsSet = 0;
         std::map<uint32_t, bool> m_switched;
         uint32_t m_nextSwitchedResend = 0;
         uint32_t m_enablesSent = 0, m_enablesSet = 0;

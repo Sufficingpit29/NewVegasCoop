@@ -807,6 +807,215 @@ namespace net
         return r.AtEnd();
     }
 
+    Bytes Encode(const TerminalState& m)
+    {
+        Writer w(MsgType::TerminalState);
+        w.U32(m.ref);
+        w.U8(m.state);
+        w.U8(static_cast<uint8_t>(m.lock));
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, TerminalState& m)
+    {
+        uint8_t lock = 0;
+        if (!r.U32(m.ref) || !r.U8(m.state) || !r.U8(lock) || !r.AtEnd() || !IsDoorRef(m.ref))
+            return false;
+        m.lock = static_cast<int8_t>(lock);
+        return m.lock >= -2 && m.lock <= 5;
+    }
+
+    Bytes Encode(const QuestItems& m)
+    {
+        Writer w(MsgType::QuestItems);
+        size_t count = w.Count16(m.items.size(), kMaxItemKinds);
+        for (size_t i = 0; i < count; ++i)
+        {
+            w.U32(m.items[i].first);
+            w.U16(m.items[i].second);
+        }
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, QuestItems& m)
+    {
+        uint16_t count;
+        if (!r.U16(count) || count > kMaxItemKinds)
+            return false;
+        m.items.resize(count);
+        for (auto& [item, n] : m.items)
+            if (!r.U32(item) || !r.U16(n) || !item)
+                return false;
+        return r.AtEnd();
+    }
+
+    Bytes Encode(const WorldCommand& m)
+    {
+        Writer w(MsgType::WorldCommand);
+        w.U8(static_cast<uint8_t>(m.kind));
+        w.U32(m.a);
+        w.U32(m.b);
+        w.U32(static_cast<uint32_t>(m.c));
+        w.U32(static_cast<uint32_t>(m.d));
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, WorldCommand& m)
+    {
+        uint8_t kind = 0;
+        uint32_t c = 0, d = 0;
+        if (!r.U8(kind) || kind < 1 || kind > static_cast<uint8_t>(WorldCommandKind::SetScale) || !r.U32(m.a) || !r.U32(m.b) || !r.U32(c) || !r.U32(d) || !r.AtEnd() ||
+            !m.a || !m.b)
+            return false;
+        m.kind = static_cast<WorldCommandKind>(kind);
+        m.c = static_cast<int32_t>(c);
+        m.d = static_cast<int32_t>(d);
+        return true;
+    }
+
+    Bytes Encode(const RefOwner& m)
+    {
+        Writer w(MsgType::RefOwner);
+        w.U32(m.ref);
+        w.U32(m.owner);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, RefOwner& m)
+    {
+        return r.U32(m.ref) && r.U32(m.owner) && m.ref != 0 && r.AtEnd();
+    }
+
+    Bytes Encode(const NpcPush& m)
+    {
+        Writer w(MsgType::NpcPush);
+        w.U32(m.ref);
+        w.F32(m.x);
+        w.F32(m.y);
+        w.F32(m.z);
+        w.F32(m.force);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, NpcPush& m)
+    {
+        return r.U32(m.ref) && r.F32(m.x) && r.F32(m.y) && r.F32(m.z) && r.F32(m.force) && m.ref != 0 &&
+            std::isfinite(m.x) && std::isfinite(m.y) && std::isfinite(m.z) && m.force >= 0 && m.force < 100000 &&
+            r.AtEnd();
+    }
+
+    Bytes Encode(const PlayerIdle& m)
+    {
+        Writer w(MsgType::PlayerIdle);
+        w.U8(m.playerId);
+        w.U32(m.idle);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, PlayerIdle& m)
+    {
+        return r.U8(m.playerId) && r.U32(m.idle) && (m.idle >> 24) != 0xFF && r.AtEnd();
+    }
+
+    Bytes Encode(const PlaceRun& m)
+    {
+        Writer w(MsgType::PlaceRun);
+        w.Flag(m.runs);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, PlaceRun& m)
+    {
+        return r.Flag(m.runs) && r.AtEnd();
+    }
+
+    Bytes Encode(const FriendVarWrite& m)
+    {
+        Writer w(MsgType::FriendVarWrite);
+        w.U32(m.form);
+        w.U16(m.var);
+        w.F32(m.value);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, FriendVarWrite& m)
+    {
+        return r.U32(m.form) && r.U16(m.var) && r.F32(m.value) && m.form && (m.form >> 24) != 0xFF &&
+            std::isfinite(m.value) && r.AtEnd();
+    }
+
+    Bytes Encode(const NpcSeat& m)
+    {
+        Writer w(MsgType::NpcSeat);
+        w.U32(m.ref);
+        w.U32(m.seat);
+        w.U8(m.index);
+        w.U8(m.phase);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, NpcSeat& m)
+    {
+        return r.U32(m.ref) && r.U32(m.seat) && r.U8(m.index) && r.U8(m.phase) && m.ref != 0 &&
+            m.phase <= NpcSeat::kGettingUp && (m.seat != 0) == (m.phase != NpcSeat::kNone) && r.AtEnd();
+    }
+
+    Bytes Encode(const GlobalStates& m)
+    {
+        Writer w(MsgType::GlobalStates);
+        size_t n = m.values.size() < kMaxGlobalsPerMessage ? m.values.size() : kMaxGlobalsPerMessage;
+        w.U8(static_cast<uint8_t>(n));
+        for (size_t i = 0; i < n; ++i)
+        {
+            w.U32(m.values[i].first);
+            w.F32(m.values[i].second);
+        }
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, GlobalStates& m)
+    {
+        uint8_t n;
+        if (!r.U8(n) || n > kMaxGlobalsPerMessage)
+            return false;
+        m.values.resize(n);
+        for (auto& [id, value] : m.values)
+            if (!r.U32(id) || !r.F32(value) || id == 0 || !std::isfinite(value))
+                return false;
+        return r.AtEnd();
+    }
+
+    Bytes Encode(const RefVars& m)
+    {
+        Writer w(MsgType::RefVars);
+        w.U32(m.ref);
+        size_t n = m.vars.size() < kMaxQuestVars ? m.vars.size() : kMaxQuestVars;
+        w.U8(static_cast<uint8_t>(n));
+        for (size_t i = 0; i < n; ++i)
+        {
+            w.U32(m.vars[i].first);
+            w.U32(static_cast<uint32_t>(m.vars[i].second));
+            w.U32(static_cast<uint32_t>(m.vars[i].second >> 32));
+        }
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, RefVars& m)
+    {
+        uint8_t n;
+        if (!r.U32(m.ref) || m.ref == 0 || !r.U8(n) || n > kMaxQuestVars)
+            return false;
+        m.vars.resize(n);
+        for (auto& [id, bits] : m.vars)
+        {
+            uint32_t lo, hi;
+            if (!r.U32(id) || !r.U32(lo) || !r.U32(hi))
+                return false;
+            bits = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+        }
+        return r.AtEnd();
+    }
+
     Bytes Encode(const ItemGrab& m)
     {
         Writer w(MsgType::ItemGrab);
@@ -1009,6 +1218,14 @@ namespace net
                 w.U32(q.objectives[j].id);
                 w.U8(q.objectives[j].status);
             }
+            size_t vars = q.vars.size() < kMaxQuestVars ? q.vars.size() : kMaxQuestVars;
+            w.U8(static_cast<uint8_t>(vars));
+            for (size_t j = 0; j < vars; ++j)
+            {
+                w.U32(q.vars[j].first);
+                w.U32(static_cast<uint32_t>(q.vars[j].second));
+                w.U32(static_cast<uint32_t>(q.vars[j].second >> 32));
+            }
         }
         return w.Take();
     }
@@ -1035,6 +1252,17 @@ namespace net
             for (QuestObjective& o : q.objectives)
                 if (!r.U32(o.id) || !r.U8(o.status) || o.status > 3)
                     return false;
+            uint8_t vars;
+            if (!r.U8(vars) || vars > kMaxQuestVars)
+                return false;
+            q.vars.resize(vars);
+            for (auto& [id, bits] : q.vars)
+            {
+                uint32_t lo, hi;
+                if (!r.U32(id) || !r.U32(lo) || !r.U32(hi))
+                    return false;
+                bits = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+            }
             for (size_t j = 0; j < i; ++j)
                 if (m.quests[j].quest == q.quest)
                     return false;
@@ -1418,6 +1646,27 @@ namespace net
     }
 
     bool DecodeTravelMarkers(Reader& r, std::vector<uint32_t>& refs)
+    {
+        uint8_t count;
+        if (!r.U8(count) || count == 0 || count > kMaxMarkersPerMessage)
+            return false;
+        refs.resize(count);
+        for (uint32_t& ref : refs)
+            if (!r.U32(ref) || !IsSharedRef(ref) || IsMadeWhilePlaying(ref))
+                return false;
+        return r.AtEnd();
+    }
+
+    Bytes EncodeShownMarkers(const std::vector<uint32_t>& refs)
+    {
+        Writer w(MsgType::ShownMarkers);
+        size_t count = w.Count8(refs.size(), kMaxMarkersPerMessage);
+        for (size_t i = 0; i < count; ++i)
+            w.U32(refs[i]);
+        return w.Take();
+    }
+
+    bool DecodeShownMarkers(Reader& r, std::vector<uint32_t>& refs)
     {
         uint8_t count;
         if (!r.U8(count) || count == 0 || count > kMaxMarkersPerMessage)
