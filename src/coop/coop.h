@@ -124,6 +124,8 @@ namespace coop
         std::vector<uint32_t> gear;
         uint32_t gearChanges = 0;
         float health = 0, maxHealth = 0;
+        uint8_t crippled = 0;
+        uint32_t idle = 0;   // the special animation their character plays
         bool Downed() const { return IsDowned(health, maxHealth); }
     };
 
@@ -211,6 +213,7 @@ namespace coop
         std::vector<HitReport> m_hits;
         std::vector<AttackReport> m_attacks;
         float m_myHealth = 0, m_myMaxHealth = 0;
+        uint8_t m_myCrippled = 0;
         bool m_healthToSend = false;
         uint32_t m_lastHealthSent = 0;
         float m_damage = 0;
@@ -232,6 +235,7 @@ namespace coop
         static constexpr uint32_t kSoloTripMs = 60000;
         uint32_t m_soloTo = 0, m_soloAt = 0;
         bool m_splitZones = false;
+        bool m_playersCollide = false;
         bool m_regroup = false;
         Pose m_expect;
         bool m_expecting = false;
@@ -405,6 +409,8 @@ namespace coop
         }
         void SetSplitZones(bool on);
         bool SplitZones() const { return m_splitZones; }
+        void SetPlayersCollide(bool on);
+        bool PlayersCollide() const { return m_playersCollide; }
         void SetMyGear(std::vector<uint32_t> items);
         void ReportHit(uint32_t targetRef, float damage, bool killed = false);
         void ReportPile(uint32_t hostRef, uint8_t kind) const;
@@ -447,7 +453,7 @@ namespace coop
         std::vector<std::string> TakeDesyncNotices() { return std::move(m_desyncNotices); }
         std::vector<net::ExplosionAt> TakeExplosions() { return std::move(m_explosions); }
         std::vector<AttackReport> TakeAttacks() { return std::move(m_attacks); }
-        void SetMyHealth(float health, float maxHealth);
+        void SetMyHealth(float health, float maxHealth, uint8_t crippled = 0);
         void DamagePlayer(uint8_t playerId, float amount);
         void SetSessionMode(const SaveMode& mode);
         const SaveMode& SessionMode() const { return m_mode; }
