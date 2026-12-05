@@ -1793,6 +1793,23 @@ namespace game
         *reinterpret_cast<float*>(reinterpret_cast<char*>(rep) + layout::kReputationInfamy) = infamy;
     }
 
+    // the game's own add and remove, for the HUD note and the rank box
+    void ChangeReputation(uint32_t form, float fame, float infamy)
+    {
+        TESForm* rep = LookupForm(form);
+        if (!rep || rep->typeID != kFormType_TESReputation)
+            return;
+        using ChangeFn = void(__thiscall*)(TESForm*, int, float);
+        const float by[2] = {infamy, fame};
+        for (int kind = 1; kind >= 0; --kind)
+        {
+            if (by[kind] > 0)
+                reinterpret_cast<ChangeFn>(addr::kReputationAdd)(rep, kind, by[kind]);
+            else if (by[kind] < 0)
+                reinterpret_cast<ChangeFn>(addr::kReputationRemove)(rep, kind, -by[kind]);
+        }
+    }
+
     void Greet(TESObjectREFR* actor)
     {
         if (g_greet && actor)
@@ -2496,6 +2513,12 @@ namespace game
     }
 
     std::vector<uint32_t> Teammates() { return FormList(g_teammates, Player()); }
+
+    void SetPersistent(TESObjectREFR* ref, bool on)
+    {
+        if (g_setPersistent && ref)
+            g_scripts->CallFunctionAlt(g_setPersistent, ref, 1, static_cast<uint32_t>(on ? 1 : 0));
+    }
 
     bool IsWaiting(TESObjectREFR* ref) { return ref && Number(g_isWaiting, ref) != 0; }
 
@@ -3488,11 +3511,42 @@ namespace game
         std::vector<SupplyList> g_boxLists;
         struct AmmoValue { TESForm* ammo; uint32_t original; };
         std::vector<AmmoValue> g_ammoValues;
-        struct AmmoCount { uint8_t* count; int32_t original; bool wide; };
+        struct AmmoCount { uint8_t* count; const TESForm* ammo; int32_t original; bool wide; };
         std::vector<AmmoCount> g_ammoCounts;
         bool g_armorAndLootRead = false;
         struct StyleWas { TESForm* style; float coverRadius, takeCover; uint8_t sideStep; uint16_t flags; };
         std::vector<StyleWas> g_styles;
+
+        template <class Use> void ForEachNode(const uint8_t* node, Use&& use)
+        {
+            for (int n = 0; node && n < 1000; node = *reinterpret_cast<const uint8_t* const*>(node + 4), ++n)
+            {
+                const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(node);
+                if (!data)
+                    break;
+                use(data);
+            }
+        }
+
+        // use(where its count is, the ammo, whether the count is 32 bits)
+        template <class Use> void ForEachAmmoCount(Use&& use)
+        {
+            auto isAmmo = [](const TESForm* form) { return form && form->typeID == layout::kFormTypeAmmo; };
+            for (const SupplyList& l : g_boxLists)
+            {
+                if (At<uint32_t>(l.list, layout::kLevListGlobal))
+                    continue;
+                ForEachNode(reinterpret_cast<const uint8_t*>(l.list) + layout::kLevListEntries, [&](const uint8_t* e) {
+                    if (const TESForm* form = *reinterpret_cast<const TESForm* const*>(e); isAmmo(form))
+                        use(const_cast<uint8_t*>(e) + layout::kLevEntryCount, form, false);
+                });
+            }
+            for (TESForm* box : LoadedOfType(layout::kFormTypeContainer))
+                ForEachNode(reinterpret_cast<const uint8_t*>(box) + layout::kContainerItemsOfBox, [&](const uint8_t* e) {
+                    if (const TESForm* form = *reinterpret_cast<const TESForm* const*>(e + 4); isAmmo(form))
+                        use(const_cast<uint8_t*>(e), form, true);
+                });
+        }
 
         void ReadArmorAndLoot()
         {
@@ -3521,27 +3575,18 @@ namespace game
                 g_styles.push_back({style, At<float>(style, layout::kStyleCoverRadius),
                     At<float>(style, layout::kStyleTakeCover), At<uint8_t>(style, layout::kStyleSideStep),
                     At<uint16_t>(style, layout::kStyleFlags)});
-            auto forEachNode = [](const uint8_t* node, auto&& use) {
-                for (int n = 0; node && n < 1000; node = *reinterpret_cast<const uint8_t* const*>(node + 4), ++n)
-                {
-                    const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(node);
-                    if (!data)
-                        break;
-                    use(data);
-                }
-            };
             std::set<const TESForm*> boxLists, kitLists;
             std::function<void(const TESForm*, std::set<const TESForm*>&)> follow =
                 [&](const TESForm* list, std::set<const TESForm*>& into) {
                     if (!list || list->typeID != layout::kFormTypeLevItem || !into.insert(list).second)
                         return;
-                    forEachNode(reinterpret_cast<const uint8_t*>(list) + layout::kLevListEntries, [&](const uint8_t* e) {
+                    ForEachNode(reinterpret_cast<const uint8_t*>(list) + layout::kLevListEntries, [&](const uint8_t* e) {
                         follow(*reinterpret_cast<const TESForm* const*>(e), into);
                     });
                 };
             auto itemsOf = [&](uint8_t type, uint32_t offset, std::set<const TESForm*>& into) {
                 for (TESForm* holder : LoadedOfType(type))
-                    forEachNode(reinterpret_cast<const uint8_t*>(holder) + offset, [&](const uint8_t* e) {
+                    ForEachNode(reinterpret_cast<const uint8_t*>(holder) + offset, [&](const uint8_t* e) {
                         follow(*reinterpret_cast<const TESForm* const*>(e + 4), into);
                     });
             };
@@ -3588,23 +3633,12 @@ namespace game
                 }
                 g_ammoValues.push_back({ammo, value});
             }
-            auto isAmmo = [](const TESForm* form) { return form && form->typeID == layout::kFormTypeAmmo; };
-            for (const SupplyList& l : g_boxLists)
-            {
-                if (At<uint32_t>(l.list, layout::kLevListGlobal))
-                    continue;
-                forEachNode(reinterpret_cast<const uint8_t*>(l.list) + layout::kLevListEntries, [&](const uint8_t* e) {
-                    if (isAmmo(*reinterpret_cast<const TESForm* const*>(e)))
-                        g_ammoCounts.push_back({const_cast<uint8_t*>(e) + layout::kLevEntryCount,
-                            *reinterpret_cast<const int16_t*>(e + layout::kLevEntryCount), false});
-                });
-            }
-            size_t ammoInLists = g_ammoCounts.size();
-            for (TESForm* box : LoadedOfType(layout::kFormTypeContainer))
-                forEachNode(reinterpret_cast<const uint8_t*>(box) + layout::kContainerItemsOfBox, [&](const uint8_t* e) {
-                    if (isAmmo(*reinterpret_cast<const TESForm* const*>(e + 4)))
-                        g_ammoCounts.push_back({const_cast<uint8_t*>(e), *reinterpret_cast<const int32_t*>(e), true});
-                });
+            size_t ammoInLists = 0;
+            ForEachAmmoCount([&](uint8_t* count, const TESForm* ammo, bool wide) {
+                ammoInLists += !wide;
+                g_ammoCounts.push_back({count, ammo, wide ? *reinterpret_cast<const int32_t*>(count) :
+                    *reinterpret_cast<const int16_t*>(count), wide});
+            });
             LOG_INFO("Balance: %zu kinds of ammo (value read as xNVSE does on %d of %d); %zu ammo entries in lists only "
                 "boxes and vendors use, %zu in boxes' own items", g_ammoValues.size(), ammoChecked - ammoDiffer, ammoChecked,
                 ammoInLists, g_ammoCounts.size() - ammoInLists);
@@ -3719,8 +3753,14 @@ namespace game
         for (const AmmoValue& a : g_ammoValues)
             *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(a.ammo) + layout::kAmmoValue) =
                 balance ? coop::AmmoValue(a.original, *balance) : a.original;
+        // a list changed since then has freed some of these entries
+        std::unordered_map<const uint8_t*, const TESForm*> ammoNow;
+        ForEachAmmoCount([&](uint8_t* count, const TESForm* ammo, bool) { ammoNow[count] = ammo; });
         for (const AmmoCount& c : g_ammoCounts)
         {
+            auto now = ammoNow.find(c.count);
+            if (now == ammoNow.end() || now->second != c.ammo)
+                continue;
             int32_t count = balance ? coop::AmmoFound(c.original, *balance) : c.original;
             if (c.wide)
                 *reinterpret_cast<int32_t*>(c.count) = count;

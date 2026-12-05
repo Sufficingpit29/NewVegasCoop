@@ -53,6 +53,7 @@ namespace game
     std::vector<uint32_t> Followers();
     bool IsTeammate(TESObjectREFR* ref);
     std::vector<uint32_t> Teammates();
+    void SetPersistent(TESObjectREFR* ref, bool on);
     bool IsWaiting(TESObjectREFR* ref);
     void SetWaiting(TESObjectREFR* ref, bool waiting);
     TESForm* FollowPackage(TESObjectREFR* target);
@@ -314,6 +315,15 @@ namespace game
     void SetDetectionAnchors(const std::vector<uint32_t>& refs);
     std::string DetectionStats();
     std::string SightTest(uint32_t watcherId, uint32_t targetId);
+    bool InstallLoadFormGuard();
+    bool InstallSaveGuard();
+    void FinishLoadedReferences();
+    bool InstallInteriorAttachGuard();
+    bool InstallTextureTableFix();
+    bool InstallPackageGuard();
+    bool InstallAnimActionGuard();
+    bool InstallObstacleGuard();
+    bool FixArrayRemoval();
     struct TalkLogLook
     {
         float scale = 1;
@@ -450,6 +460,7 @@ namespace game
     struct ReputationInfo { uint32_t form; std::string name; float fame, infamy; };
     std::vector<ReputationInfo> ReadReputations();
     void WriteReputation(uint32_t form, float fame, float infamy);
+    void ChangeReputation(uint32_t form, float fame, float infamy);
     void CloseMenu();
     TESObjectREFR* DialoguePartner();
     struct Spoken

@@ -71,6 +71,7 @@ namespace game
             return why = "no scene root", false;
 
         bool loaded = reinterpret_cast<bool(__thiscall*)(void*)>(layout::kCellLoadRefs)(cell);
+        FinishLoadedReferences();
         reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kCellAttachStart)(cell, root);
         int afterStart = StateOf(cell);
         void* havok = reinterpret_cast<void*(__thiscall*)(void*)>(layout::kCellHavokWorld)(cell);

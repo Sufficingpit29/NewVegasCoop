@@ -28,6 +28,8 @@
 #include "dev/dump_game.h"
 #include "dev/reg_watch.h"
 #include "dev/second_copy.h"
+#include "game/path_avoid_fix.h"
+#include "game/havok_clip_fix.h"
 #include "coop/party_perks.h"
 #include "game/addresses.h"
 #include "game/far_cells.h"
@@ -211,8 +213,8 @@ namespace
         if (g_missingPlugins.empty())
             return false;
         game::ShowMessage("Co-op can't start: " + g_missingPlugins + (g_missingPlugins.find(',') == std::string::npos ?
-            " isn't" : " aren't") + " installed (or didn't load). Co-op needs JIP LN NVSE, kNVSE and Real Time Menus "
-            "in Fallout New Vegas\\Data\\NVSE\\Plugins. Install them, then restart the game.");
+            " isn't" : " aren't") + " installed (or didn't load). Co-op needs JIP LN NVSE, JohnnyGuitar NVSE, kNVSE "
+            "and Real Time Menus in Fallout New Vegas\\Data\\NVSE\\Plugins. Install them, then restart the game.");
         return true;
     }
 
@@ -1135,7 +1137,8 @@ namespace
             TESObjectREFR* ref = game::LookupRef(id);
             if (ref && game::IsActor(ref) && ref != game::Player())
             {
-                game::Remove(ref);
+                game::SetEnabled(ref, false);
+                game::SetPersistent(ref, true);
                 ++removed;
             }
             else if (ref)
@@ -1143,7 +1146,7 @@ namespace
         }
         if (!leftover.empty())
             LOG_INFO("Removed %zu co-op character(s) left in the save (friends', copies of the host's NPCs; %zu "
-                "listed)", removed, leftover.size());
+                "listed): disabled, not deleted", removed, leftover.size());
         game::NoteMadeCharacters({});
         g_notedMade.clear();
         g_worldLoaded = true;
@@ -2203,6 +2206,8 @@ namespace
             game::KeepVatsFeel();
         if (g_config.borderless)
             display::Update();
+        game::InstallPathAvoidFix();
+        game::InstallHavokClipFix();
         dev::EveryFrame();
         LARGE_INTEGER start, end;
         QueryPerformanceCounter(&start);
@@ -2349,6 +2354,18 @@ namespace
             g_startSoon = false;
             g_nextIntroCheck = now + 2000;
             TryStartCoop();
+        }
+
+        {
+            static bool s_pausedForLoad = false;
+            bool loading = game::InLoadingScreen();
+            if (loading != s_pausedForLoad)
+            {
+                s_pausedForLoad = loading;
+                LOG_DEBUG("Loading screen %s: the world work %s", loading ? "up" : "gone", loading ? "waits" : "goes on");
+            }
+            if (loading)
+                return;
         }
 
         for (const game::Hit& hit : game::TakeHits())
@@ -2701,6 +2718,7 @@ namespace
                 g_notedMade = std::move(made);
             }
         }
+        game::FinishLoadedReferences();
         g_partClock.Done(kPartSaves);
     }
 
@@ -2726,13 +2744,14 @@ namespace
                 "NO: the game can run out of memory and crash");
             g_warnNoLargeAddress = !a.large;
             const std::pair<const wchar_t*, const char*> kNeeded[] = {{L"jip_nvse.dll", "JIP LN NVSE"},
+                {L"johnnyguitar.dll", "JohnnyGuitar NVSE"},
                 {L"kNVSE.dll", "kNVSE"}, {L"RealTimeMenus.dll", "Real Time Menus"}};
             for (const auto& [dll, name] : kNeeded)
                 if (GetModuleHandleW(dll))
                     LOG_INFO("Found %ls", dll);
                 else
                 {
-                    LOG_ERROR("%ls is missing: install it (JIP LN NVSE, kNVSE and Real Time Menus are needed for "
+                    LOG_ERROR("%ls is missing: install it (JIP LN NVSE, JohnnyGuitar NVSE, kNVSE and Real Time Menus are needed for "
                         "co-op)", dll);
                     g_missingPlugins += std::string(g_missingPlugins.empty() ? "" : ", ") + name;
                 }
@@ -2746,8 +2765,26 @@ namespace
             game::InstallFarCellGuard();
             game::InstallFarInteriorGuard();
             game::InstallNpcTakeGuard();
+            if (!game::InstallPackageGuard())
+                LOG_WARN("NPCs: the game's package radius call isn't as expected; not guarded");
+            if (!game::InstallAnimActionGuard())
+                LOG_WARN("NPCs: the game's animation action code isn't as expected; not guarded");
             if (!game::InstallDetectionNearFriends())
                 LOG_WARN("Detection: the game's code isn't as expected; NPCs near a friend far away won't notice them");
+            if (game::InstallLoadFormGuard())
+                LOG_INFO("Saves: loading checks the forms it replaces (hooked BGSSaveLoadGame::ClearForm's call)");
+            else
+                LOG_WARN("Saves: ClearForm's call in LoadGame isn't as expected; not guarded");
+            if (!game::InstallSaveGuard())
+                LOG_WARN("Saves: the game's save call isn't as expected; not guarded");
+            if (!game::InstallInteriorAttachGuard())
+                LOG_WARN("Interiors: the game's attach call isn't as expected; not guarded");
+            if (!game::FixArrayRemoval())
+                LOG_WARN("Lists: the game's code for taking an entry out isn't as expected; not fixed");
+            if (!game::InstallObstacleGuard())
+                LOG_WARN("NPCs: the game's obstacle code isn't as expected; not guarded");
+            if (!game::InstallTextureTableFix())
+                LOG_WARN("Textures: the game's texture table isn't as expected; not guarded");
             if (game::InstallAllyDetectionSkip())
                 LOG_INFO("Sneak: other players' characters don't count as seeing you (hooked the sneak meter's teammate check)");
             else
