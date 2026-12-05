@@ -364,7 +364,7 @@ TEST(smoother_blends_where_they_look)
     s.Add(0, coop::Pose{1, 0, 0, 0, 0, 0, 0, 0.2f}, 1000);
     s.Add(100, coop::Pose{1, 0, 0, 0, 0, 0, 0, 0.6f}, 1100);
     coop::Pose out;
-    CHECK(s.Sample(1050 + coop::Smoother::kDelayMs, out) && out.pitch > 0.2f && out.pitch < 0.6f);
+    CHECK(s.Sample(1050 + s.DelayMs(), out) && out.pitch > 0.2f && out.pitch < 0.6f);
     CHECK(s.Sample(5000, out) && out.pitch == 0.6f);
 }
 
@@ -379,11 +379,20 @@ TEST(movement_flags_keep_jumping)
 
 TEST(unknown_player_flags_are_rejected)
 {
-    Bytes b = Encode(PlayerState{1, 0, 0, 0, 0, 0, 0, 0x80});
+    Bytes b = Encode(PlayerState{1, 0, 0, 0, 0, 0, 0, 0x10});
     Reader r(b);
     MsgType type;
     PlayerState out;
     CHECK(r.Type(type) && !Decode(r, out));
+}
+
+TEST(third_person_flag_reaches_friends)
+{
+    Bytes b = Encode(PlayerState{1, 0, 0, 0, 0, 0, 0, coop::Pose::kThirdPerson | coop::Pose::kWeaponOut});
+    Reader r(b);
+    MsgType type;
+    PlayerState out;
+    CHECK(r.Type(type) && Decode(r, out) && out.flags == (coop::Pose::kThirdPerson | coop::Pose::kWeaponOut));
 }
 
 TEST(smoother_keeps_flags)
@@ -392,7 +401,7 @@ TEST(smoother_keeps_flags)
     coop::Pose p;
     s.Add(0, {7, 0, 0, 0, 0, coop::Pose::kWeaponOut, 0x201}, 1000);
     s.Add(100, {7, 100, 0, 0, 0, 0}, 1100);
-    CHECK(s.Sample(1050 + coop::Smoother::kDelayMs, p) && p.flags == coop::Pose::kWeaponOut && p.moves == 0x201);
+    CHECK(s.Sample(1050 + s.DelayMs(), p) && p.flags == coop::Pose::kWeaponOut && p.moves == 0x201);
     CHECK(s.Sample(5000, p) && p.flags == 0);
 }
 
@@ -415,7 +424,7 @@ TEST(smoother_blends_between_updates)
     CHECK(!s.Sample(0, p));
     s.Add(0, {7, 0, 0, 0, 0}, 1000);
     s.Add(100, {7, 100, 0, 0, 0}, 1100);
-    CHECK(s.Sample(1050 + coop::Smoother::kDelayMs, p) && p.x == 50 && p.space == 7);
+    CHECK(s.Sample(1050 + s.DelayMs(), p) && p.x == 50 && p.space == 7);
     CHECK(s.Sample(5000, p) && p.x == 100);
     CHECK(s.Sample(0, p) && p.x == 0);
 }
@@ -427,8 +436,31 @@ TEST(smoother_ignores_old_updates_and_jumps_between_places)
     s.Add(100, {1, 0, 0, 0, 0}, 100);
     s.Add(50, {1, 999, 0, 0, 0}, 110);
     s.Add(200, {2, 100, 0, 0, 0}, 200);
-    CHECK(s.Sample(150 + coop::Smoother::kDelayMs, p) && p.x == 0 && p.space == 1);
-    CHECK(s.Sample(200 + coop::Smoother::kDelayMs, p) && p.x == 100 && p.space == 2);
+    CHECK(s.Sample(150 + s.DelayMs(), p) && p.x == 0 && p.space == 1);
+    CHECK(s.Sample(200 + s.DelayMs(), p) && p.x == 100 && p.space == 2);
+}
+
+TEST(smoother_buffer_grows_with_jitter_and_shrinks_slowly)
+{
+    coop::Smoother s;
+    uint32_t local = 1000;
+    for (uint32_t i = 0; i < 40; ++i)
+        s.Add(i * 50, {1, static_cast<float>(i), 0, 0, 0}, local + i * 50 + ((i % 3) ? 60 : 0));
+    uint32_t jittery = s.DelayMs();
+    CHECK(jittery > 100 && jittery <= coop::Smoother::kMaxDelayMs);
+    for (uint32_t i = 40; i < 60; ++i)
+        s.Add(i * 50, {1, static_cast<float>(i), 0, 0, 0}, local + i * 50);
+    CHECK(s.DelayMs() < jittery && s.DelayMs() + 25 >= jittery);
+}
+
+TEST(smoother_keeps_moving_briefly_when_updates_are_late)
+{
+    coop::Smoother s;
+    coop::Pose p;
+    s.Add(0, {1, 0, 0, 0, 0}, 1000);
+    s.Add(50, {1, 10, 0, 0, 0}, 1050);
+    CHECK(s.Sample(1050 + s.DelayMs() + 100, p) && p.x > 25 && p.x < 35);
+    CHECK(s.Sample(1050 + s.DelayMs() + 5000, p) && p.x == 10);
 }
 
 TEST(smoother_turns_the_short_way)
@@ -437,7 +469,7 @@ TEST(smoother_turns_the_short_way)
     coop::Pose p;
     s.Add(0, {0, 0, 0, 0, 6.2f}, 0);
     s.Add(100, {0, 0, 0, 0, 0.2f}, 100);
-    CHECK(s.Sample(50 + coop::Smoother::kDelayMs, p) && (p.heading > 6.2f || p.heading < 0.2f));
+    CHECK(s.Sample(50 + s.DelayMs(), p) && (p.heading > 6.2f || p.heading < 0.2f));
 }
 
 TEST(gear_round_trip_and_limits)
@@ -1820,6 +1852,34 @@ int main(int argc, char** argv)
     else
         std::printf("\nAll tests passed\n");
     return g_failures ? 1 : 0;
+}
+
+TEST(players_collide_is_the_hosts_switch)
+{
+    net::PlayersCollideOn m;
+    Bytes on = Encode(net::PlayersCollideOn{true});
+    Reader r1(on);
+    MsgType t;
+    CHECK(r1.Type(t) && t == MsgType::PlayersCollide && Decode(r1, m) && m.on);
+    net::Writer w(MsgType::PlayersCollide);
+    w.U8(2);
+    Bytes odd = w.Take();
+    Reader r2(odd);
+    CHECK(r2.Type(t) && !Decode(r2, m));
+
+    coop::Coop host, a;
+    CHECK(host.Host(kTestPort, "Host"));
+    host.SetPlayersCollide(true);
+    CHECK(!a.PlayersCollide());
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    std::vector<coop::Coop*> all{&host, &a};
+    CHECK(RunUntil(all, [&] { return a.InGame() && a.PlayersCollide(); }));
+    a.SetPlayersCollide(false);
+    CHECK(a.PlayersCollide());
+    host.SetPlayersCollide(false);
+    CHECK(RunUntil(all, [&] { return !a.PlayersCollide(); }));
+    host.Stop();
+    a.Stop();
 }
 
 TEST(split_zones_off_a_door_takes_the_group)

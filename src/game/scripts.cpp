@@ -54,6 +54,7 @@ namespace game
         Script* g_noTalk = nullptr;
         Script* g_fire = nullptr;
         std::array<Script*, coop::kAttackVersions> g_attackAnim{};
+        std::array<Script*, coop::kAttackVersions> g_attackAnimAimed{};
         std::array<Script*, coop::kAttackVersions> g_throwAnim{};
         std::array<Script*, coop::kAttackVersions> g_mineAnim{};
         Script* g_placeAt = nullptr;
@@ -234,6 +235,7 @@ namespace game
         Script* g_pcRemovePackage = nullptr;
         Script* g_teammates = nullptr;
         Script* g_setPersistent = nullptr;
+        Script* g_reset3D = nullptr;
         Script* g_isWaiting = nullptr;
         Script* g_setWaiting = nullptr;
         Script* g_followPackage = nullptr;
@@ -381,6 +383,7 @@ namespace game
             "  PlaceAtCell rForm 1 rWhere fX fY fZ\n"
             "End\n");
         g_attackAnim = CompileVersions("attack animation", "AttackRight");
+        g_attackAnimAimed = CompileVersions("aimed attack animation", "AttackRightIS");
         g_rounds = Compile("rounds",
             "int iRounds\n"
             "Begin Function {}\n"
@@ -1725,6 +1728,10 @@ namespace game
         g_isTeammate = Compile("is teammate",
             "Begin Function {}\n"
             "  SetFunctionValue GetPlayerTeammate\n"
+            "End\n");
+        g_reset3D = Compile("reset 3D",
+            "Begin Function {}\n"
+            "  Reset3DState\n"
             "End\n");
         g_setPersistent = Compile("set persistent",
             "int iOn\n"

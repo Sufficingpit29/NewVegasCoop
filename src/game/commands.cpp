@@ -597,6 +597,22 @@ namespace game
         return true;
     }
 
+    bool PlayLayerGroup(TESObjectREFR* ref, uint16_t group)
+    {
+        static std::map<uint16_t, Script*> s_scripts;
+        const char* name = PlayableGroupName(group);
+        if (!ref || !name)
+            return false;
+        auto it = s_scripts.find(group);
+        if (it == s_scripts.end())
+            it = s_scripts.emplace(group, Compile("play layer group", std::string("Begin Function {}\n  PlayGroupAlt ") +
+                name + " 1\nEnd\n")).first;
+        if (!it->second)
+            return false;
+        g_scripts->CallFunctionAlt(it->second, ref, 0);
+        return true;
+    }
+
     const void* Model(TESObjectREFR* ref)
     {
         return ref ? ref->GetNiNode() : nullptr;

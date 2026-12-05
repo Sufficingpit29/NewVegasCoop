@@ -2140,6 +2140,17 @@ namespace
     void EveryFrameWork()
     {
         game::FaceToneFrame();
+        {
+            static int s_tone = -1;
+            if (s_tone != (g_config.faceTone ? 1 : 0))
+            {
+                s_tone = g_config.faceTone ? 1 : 0;
+                game::SetFaceRemakes(g_config.faceTone);
+                LOG_INFO("Looks: skin-tone head remakes %s", g_config.faceTone ? "on" : "off (FaceTone=0)");
+            }
+            if (game::InLoadingScreen() || g_hasTravel)
+                game::HoldFaceRemakes(GetTickCount() + 5000);
+        }
         if (g_loadWatch)
             WatchLoading();
         g_coop.Update();
@@ -2283,13 +2294,28 @@ namespace
             s_maxHealth = game::MaxHealth(game::Player());
             if (g_downed)
                 s_health = 0;
-            g_coop.SetMyHealth(s_health, s_maxHealth);
+            static uint8_t s_crippled = 0;
+            static uint32_t s_nextCrippledCheck = 0;
+            if (coop::IsDue(now, s_nextCrippledCheck))
+            {
+                s_nextCrippledCheck = now + 500;
+                s_crippled = game::CrippledLimbs(game::Player());
+            }
+            g_coop.SetMyHealth(s_health, s_maxHealth, s_crippled);
         }
 
         coop::Pose me;
         if (!game::GetPose(game::Player(), me))
             return;
         me.flags = game::StanceFlags(game::Player());
+        if ((me.flags & coop::Pose::kWeaponOut) && game::IsAiming(game::Player()))
+            me.flags |= coop::Pose::kAiming;
+        if ((me.flags & coop::Pose::kWeaponOut) && game::IsBlocking(game::Player()))
+            me.flags |= coop::Pose::kBlocking;
+        if (game::PipBoyOpen())
+            me.flags |= coop::Pose::kPipBoy;
+        if (game::IsThirdPerson())
+            me.flags |= coop::Pose::kThirdPerson;
         me.moves = game::MovementFlags(game::Player());
         if (game::IsJumping(game::Player()))
             me.moves |= coop::moves::kJump;

@@ -197,6 +197,7 @@ namespace net
         w.U8(m.playerId);
         w.F32(m.health);
         w.F32(m.maxHealth);
+        w.U8(m.crippled);
         return w.Take();
     }
 
@@ -300,7 +301,7 @@ namespace net
 
     bool Decode(Reader& r, PlayerHealth& m)
     {
-        return r.U8(m.playerId) && r.F32(m.health) && r.F32(m.maxHealth) && r.AtEnd() &&
+        return r.U8(m.playerId) && r.F32(m.health) && r.F32(m.maxHealth) && r.U8(m.crippled) && r.AtEnd() &&
             m.health >= -kMaxHealth && m.health <= kMaxHealth && m.maxHealth > 0 && m.maxHealth <= kMaxHealth;
     }
 
@@ -1393,6 +1394,18 @@ namespace net
         if (!r.Flag(m.on) || !r.AtEnd())
             return false;
         return true;
+    }
+
+    Bytes Encode(const PlayersCollideOn& m)
+    {
+        Writer w(MsgType::PlayersCollide);
+        w.Flag(m.on);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, PlayersCollideOn& m)
+    {
+        return r.Flag(m.on) && r.AtEnd();
     }
 
     Bytes EncodeTravelMarkers(const std::vector<uint32_t>& refs)

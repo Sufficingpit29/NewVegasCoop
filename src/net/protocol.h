@@ -104,6 +104,7 @@ namespace net
         ItemGrab = 103,
         NpcPose = 104,
         NpcLimbs = 105,
+        PlayersCollide = 117,
         MineChange = 63,
         ModsMatch = 48,
         NpcSpotAsk = 80,
@@ -208,7 +209,7 @@ namespace net
         float pitch = 0;
         uint16_t runSpeed = 0;
     };
-    constexpr uint8_t kKnownPlayerStateFlags = 0x03;
+    constexpr uint8_t kKnownPlayerStateFlags = 0xE7;
     constexpr float kMaxPitch = 1.6f;
     constexpr size_t kMaxGearItems = 32;
     constexpr uint8_t kNoCondition = 255;
@@ -232,6 +233,7 @@ namespace net
         uint8_t playerId = 0;
         float health = 0;
         float maxHealth = 0;
+        uint8_t crippled = 0;
     };
     struct Damage
     {
@@ -716,6 +718,12 @@ namespace net
     };
     Bytes Encode(const SplitZonesOn& m);
     bool Decode(Reader& r, SplitZonesOn& m);
+    struct PlayersCollideOn
+    {
+        bool on = false;
+    };
+    Bytes Encode(const PlayersCollideOn& m);
+    bool Decode(Reader& r, PlayersCollideOn& m);
     constexpr size_t kMaxMarkersPerMessage = 200;
     Bytes EncodeTravelMarkers(const std::vector<uint32_t>& refs);
     bool DecodeTravelMarkers(Reader& r, std::vector<uint32_t>& refs);
