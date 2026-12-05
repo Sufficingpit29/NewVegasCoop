@@ -195,6 +195,12 @@ void Config::LoadPlayer(const std::string& path)
     coopBalanced = flag("bCoopBalanced", coopBalanced);
     friendlyFire = flag("bFriendlyFire", friendlyFire);
     farAreas = flag("bFarAreas", farAreas);
+    playersCollide = flag("bPlayersCollide", playersCollide);
+    travelMode = number("iTravelMode", travelMode, 0, 3);
+    if (travelMode > 2)
+        travelMode = 0;
+    travelKey = number("iTravelKey", travelKey, 1, 255);
+    travelSeconds = number("iTravelSeconds", travelSeconds, 5, 60);
     if (fieldOfView && fieldOfView < 60)
         fieldOfView = 60;
 }
@@ -265,6 +271,10 @@ Config Config::Load(const std::string& iniPath)
     }
     c.allowSecondCopy = Read(iniPath, "AllowSecondCopy", "0") == "1";
     c.autoApproveJoins = Read(iniPath, "AutoApproveJoins", "0") == "1";
+    c.travelMode = Number(Read(iniPath, "iTravelMode", Read(iniPath, "bAskBeforeFollowing", "1") == "0" ? "1" : "0"),
+        0, 3, 0);
+    if (c.travelMode > 2)
+        c.travelMode = 0;
     c.lanCoop = Read(iniPath, "LanCoop", "0") == "1";
     c.ipHosting = Read(iniPath, "IpHosting", "0") == "1";
     std::string joinAddress = Read(iniPath, "JoinAddress", "");

@@ -807,6 +807,18 @@ namespace net
         return r.AtEnd();
     }
 
+    Bytes Encode(const PlayerLeaving& m)
+    {
+        Writer w(MsgType::PlayerLeaving);
+        w.U8(m.player);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, PlayerLeaving& m)
+    {
+        return r.U8(m.player) && r.AtEnd();
+    }
+
     Bytes Encode(const TerminalState& m)
     {
         Writer w(MsgType::TerminalState);

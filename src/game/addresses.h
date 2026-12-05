@@ -348,6 +348,14 @@ namespace game::layout
     constexpr uintptr_t kCellAttachStart = 0x00552970;
     constexpr uintptr_t kCellAttachPortalGraphCall = 0x00552AAC;   // in kCellAttachStart: the scene's portal graph set
     constexpr uintptr_t kSetPortalGraph = 0x00B5DDF0;
+    constexpr uintptr_t kPullInOutsideGridCall = 0x00627247;   // LoadedAreaBound::Update, on a new grid centre
+    constexpr uintptr_t kPullInOutsideGrid = 0x006286F0;
+    constexpr uintptr_t kFloorWarpActorCall = 0x006274C8;   // LoadedAreaBound::Update, what's in the floor under the grid
+    constexpr uintptr_t kFloorWarpActor = 0x006295E0;
+    constexpr uintptr_t kFloorWarpBodyCall = 0x00627730;
+    constexpr uintptr_t kFloorWarpBody = 0x00628F90;
+    constexpr uintptr_t kRigidBodyCollidable = 0x0043B560;
+    constexpr uintptr_t kFindCollidableRef = 0x0062B4E0;
     constexpr uintptr_t kCellAttachFinish = 0x0054BCF0;
     constexpr uintptr_t kCellDetach = 0x00552BD0;
     constexpr uintptr_t kCellNode = 0x00545CF0;
@@ -359,6 +367,7 @@ namespace game::layout
     constexpr uintptr_t kOutdoorHavokWorld = 0x00451010;
     constexpr uintptr_t kHavokBeforeAttach = 0x00C66300;
     constexpr uintptr_t kHavokAfterAttach = 0x00C6B540;
+    constexpr uintptr_t kHavokStepSimulation = 0x00C6AE70;
     constexpr uintptr_t kCellLoadRefs = 0x00550340;
     constexpr uintptr_t kTesEnterInterior = 0x00453DC0;
     constexpr uintptr_t kTesEnterInteriorCalls[] = {0x00455ED3, 0x0093C3D4, 0x0087709C};

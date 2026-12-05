@@ -110,6 +110,7 @@ namespace net
         RefOwner = 112,
         WorldCommand = 113,
         TerminalState = 114,
+        PlayerLeaving = 115,
         QuestItems = 116,
         PlayersCollide = 117,
         ShownMarkers = 118,
@@ -1046,6 +1047,12 @@ namespace net
     };
     Bytes Encode(const GlobalStates& m);
     bool Decode(Reader& r, GlobalStates& m);
+    struct PlayerLeaving
+    {
+        uint8_t player = 0;
+    };
+    Bytes Encode(const PlayerLeaving& m);
+    bool Decode(Reader& r, PlayerLeaving& m);
     // a push that throws an actor over (BaseProcess::PushActorAway): from where, how hard
     struct NpcPush
     {

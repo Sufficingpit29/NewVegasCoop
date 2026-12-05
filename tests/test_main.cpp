@@ -6654,6 +6654,39 @@ TEST(whoever_is_still_on_the_way_isnt_frozen)
     host.Stop();
 }
 
+TEST(travelling_apart_waits_for_nobody)
+{
+    coop::Coop host, a;
+    host.SetTravelCooldownMs(100);
+    CHECK(host.Host(kTestPort, "Host"));
+    host.SetSplitZones(true);
+    host.SetMyPose({5, 0, 0, 0, 0});
+    a.SetMyPose({5, 100, 0, 0, 0});
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    std::vector<coop::Coop*> all{&host, &a};
+    CHECK(RunUntil(all, [&] { return a.Remotes().size() == 1 && a.SplitZones(); }));
+    RunUntil(all, [] { return false; }, 200);
+
+    coop::Pose p;
+    uint8_t leader;
+    host.SetMyPose({7, 0, 0, 0, 0});
+    CHECK(RunUntil(all, [&] { return a.TakeTravel(p, leader); }));
+    CHECK(!host.Frozen() && !a.Frozen());
+
+    host.ShareSave("Quicksave.fos", true);
+    CHECK(host.Frozen());
+    a.LoadedHostSave();
+    CHECK(RunUntil(all, [&] { return !host.Frozen(); }));
+
+    RunUntil(all, [] { return false; }, 200);
+    host.SetTravelTogether(true);
+    host.SetMyPose({9, 0, 0, 0, 0});
+    CHECK(RunUntil(all, [&] { return a.TakeTravel(p, leader); }));
+    CHECK(host.Frozen());
+    a.Stop();
+    host.Stop();
+}
+
 TEST(the_world_waits_until_everyone_has_loaded)
 {
     coop::LoadGate g;

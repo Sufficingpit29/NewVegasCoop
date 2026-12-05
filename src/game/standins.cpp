@@ -30,12 +30,24 @@ namespace game
     bool StandIns::Shown(uint8_t playerId) const
     {
         auto e = m_entries.find(playerId);
-        return e != m_entries.end() && e->second.ref && !e->second.farHidden && !e->second.elsewhere;
+        return e != m_entries.end() && e->second.ref && !e->second.farHidden && !e->second.elsewhere &&
+            !m_leaving.count(playerId);
     }
 
     namespace
     {
         constexpr uint32_t kRedressEveryMs = 600000;
+    }
+
+    void StandIns::Leaving(uint8_t playerId, uint32_t now, uint32_t theirSpace)
+    {
+        coop::Pose pose;
+        bool placed = false;
+        if (auto e = m_entries.find(playerId); e != m_entries.end() && e->second.ref && GetPose(e->second.ref, pose))
+            placed = true;
+        uint32_t space = theirSpace ? theirSpace : placed ? pose.space : 0;
+        m_leaving[playerId] = {now ? now : 1, space, pose.x, pose.y, placed};
+        LOG_DEBUG("Player %u started through a load door or fast travel: their character fades out", playerId);
     }
 
     void StandIns::Update(const coop::Coop& coop, uint32_t now, const coop::Pose& myPose, bool cutscene)
@@ -78,21 +90,67 @@ namespace game
             }
             bool elsewhere = known && pose.space != myPose.space;
             bool runHere = elsewhere && InRunPlace(pose.space, pose.x, pose.y);
-            if (!known || (elsewhere && !runHere) || tooFar)
+            constexpr uint32_t kLeaveFadeMs = 300, kLeaveMaxMs = 15000, kLeaveLongestMs = 180000, kSilentMs = 1000;
+            constexpr float kArrivedFar = 2000.0f;
+            constexpr uint32_t kGoneQuietMs = 2500;
+            if (uint32_t heard = remote.motion.HeardAt(); known && heard && now - heard > kGoneQuietMs &&
+                !m_leaving.count(id))
+            {
+                auto e = m_entries.find(id);
+                coop::Pose was;
+                bool placed = e != m_entries.end() && e->second.ref && GetPose(e->second.ref, was);
+                m_leaving[id] = {now ? now : 1, placed ? was.space : pose.space, was.x, was.y, placed, true};
+                LOG_DEBUG("Player %u went quiet (a loading screen): their character fades out", id);
+            }
+            bool leaving = false;
+            if (auto l = m_leaving.find(id); l != m_leaving.end())
+            {
+                uint32_t heard = remote.motion.HeardAt();
+                bool silent = !heard || now - heard > kSilentMs;
+                bool stayed = now - l->second.at > kLeaveMaxMs && !silent;
+                if (silent)
+                    l->second.wentSilent = true;
+                bool arrived = known && !silent && (l->second.wentSilent || (l->second.placed &&
+                    pose.space == l->second.space && std::hypot(pose.x - l->second.x, pose.y - l->second.y) > kArrivedFar));
+                if (stayed || arrived || now - l->second.at > kLeaveLongestMs ||
+                    (known && l->second.space && pose.space != l->second.space))
+                {
+                    m_leaving.erase(l);
+                    // over before the fade finished: show it again
+                    auto e = m_entries.find(id);
+                    if (e != m_entries.end() && e->second.ref && Live(e->second) && !e->second.farHidden)
+                    {
+                        SetActorAlpha(e->second.ref, e->second.hidden ? 0.0f : 1.0f);
+                        LOG_INFO("%s's character shown again where they are", remote.name.c_str());
+                    }
+                }
+                else
+                {
+                    leaving = true;
+                    auto e = m_entries.find(id);
+                    if (e != m_entries.end() && e->second.ref && Live(e->second) && !e->second.farHidden &&
+                        now - l->second.at < kLeaveFadeMs)
+                    {
+                        SetActorAlpha(e->second.ref, 1.0f - static_cast<float>(now - l->second.at) / kLeaveFadeMs);
+                        leaving = false;
+                    }
+                }
+            }
+            if (!known || (elsewhere && !runHere) || tooFar || leaving)
             {
                 if (auto it = m_entries.find(id); it != m_entries.end())
                 {
                     ShowOnMap(it->second, false);
                     Entry& away = it->second;
                     bool elsewhere = known && pose.space != myPose.space;
-                    if ((tooFar || elsewhere) && away.ref && Live(away) && !away.farHidden)
+                    if ((tooFar || elsewhere || leaving) && away.ref && Live(away) && !away.farHidden)
                     {
                         SetActorAlpha(away.ref, 0.0f);
                         SetCulled(away.ref, true);
                         SetCollision(away.ref, false);
                         away.farHidden = true;
                         LOG_INFO("%s's character hidden while %s", remote.name.c_str(),
-                            elsewhere ? "they're in another place" : "out of reach");
+                            leaving ? "they go through a door or fast travel" : elsewhere ? "they're in another place" : "out of reach");
                     }
                 }
                 continue;

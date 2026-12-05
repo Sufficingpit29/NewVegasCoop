@@ -1200,7 +1200,13 @@ namespace game
         }
 
         bool LockedAgainstPlayer(TESObjectREFR* ref);
+        bool DoorTripEnding();
+    }
 
+    bool LeavingThroughDoor() { return DoorTripEnding(); }
+
+    namespace
+    {
         bool DoorTripEnding()
         {
             TESObjectREFR* player = Player();

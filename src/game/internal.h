@@ -118,6 +118,7 @@ namespace game
     extern Script* g_medicine;
     extern Script* g_level;
     extern Script* g_hit;
+    extern Script* g_hitFight;
     extern Script* g_maxHealth;
     extern Script* g_changeHealth;
     extern Script* g_makeCompanion;

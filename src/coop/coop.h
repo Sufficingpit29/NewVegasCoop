@@ -239,6 +239,7 @@ namespace coop
         static constexpr uint32_t kSoloTripMs = 60000;
         uint32_t m_soloTo = 0, m_soloAt = 0;
         bool m_splitZones = false;
+        bool m_travelTogether = false;
         bool m_playersCollide = false;
         bool m_regroup = false;
         Pose m_expect;
@@ -284,6 +285,7 @@ namespace coop
         std::map<uint8_t, bool> m_placeRunSent;
         bool m_hostRunsMyPlace = true;
         std::vector<net::FriendVarWrite> m_friendVarWrites;
+        std::vector<uint8_t> m_leavings;
         std::vector<net::TerminalState> m_terminals;
         std::vector<net::QuestItems> m_questItems;
         std::vector<net::NpcPose> m_npcPoses;
@@ -427,6 +429,7 @@ namespace coop
         }
         void SetSplitZones(bool on);
         bool SplitZones() const { return m_splitZones; }
+        void SetTravelTogether(bool on) { m_travelTogether = on; }
         void SetPlayersCollide(bool on);
         bool PlayersCollide() const { return m_playersCollide; }
         void SetMyGear(std::vector<uint32_t> items);
@@ -496,6 +499,7 @@ namespace coop
         int Dragging(uint8_t dragger) const;
         bool TakeGameOver(net::GameOver& out);
         bool TakeTravel(Pose& out, uint8_t& leader);
+        void StayHere();
         void ForgetMyPlace();
         void SetNpcs(uint32_t space, std::vector<net::NpcState> npcs, std::vector<uint32_t> spaces = {});
         const std::map<uint32_t, RemoteNpc>& Npcs() const { return m_npcs; }
@@ -541,6 +545,8 @@ namespace coop
         void SendNpcSeat(const net::NpcSeat& m);
         void SendRefOwner(uint32_t ref, uint32_t owner);
         void SendWorldCommand(const net::WorldCommand& m);
+        void SendLeaving();
+        std::vector<uint8_t> TakeLeavings() { return std::move(m_leavings); }
         void SendTerminal(const net::TerminalState& m);
         std::vector<net::TerminalState> TakeTerminals() { return std::move(m_terminals); }
         void SendQuestItems(const net::QuestItems& m);
@@ -640,6 +646,7 @@ namespace coop
         bool Frozen() const { return m_frozen && !m_expecting && !m_hasTravel; }
         uint8_t FrozenFor() const { return m_frozenFor; }
         void LoadedHostSave() { SendArrived(); }
+        void DontWaitForUs() { SendArrived(); }
         void ShareSave(const std::string& file, bool load);
         std::vector<net::SaveOrder> TakeSaveOrders() { return std::move(m_saveOrders); }
         void AskHostToSave(const std::string& ourSave);

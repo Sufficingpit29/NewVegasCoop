@@ -500,6 +500,48 @@ namespace game
                 g_setGraph(sceneNode, graph);
         }
 
+        using PullInFn = void(__thiscall*)(void* bound);
+        PullInFn g_pullIn = nullptr;
+
+        // the game moves everything loaded outside the player's grid to a marker in its middle cell: with cells
+        // attached around a friend, that's all of theirs
+        void __fastcall PullInHook(void* bound, void*)
+        {
+            if (g_ours.empty())
+                g_pullIn(bound);
+            else
+                LOG_DEBUG("Far cells: what's outside our grid stays where it is (%zu cells attached)", g_ours.size());
+        }
+
+        using WarpActorFn = void(__thiscall*)(void* bound, TESObjectREFR* actor);
+        using WarpBodyFn = void(__thiscall*)(void* bound, void* body, void* moved);
+        WarpActorFn g_warpActor = nullptr;
+        WarpBodyFn g_warpBody = nullptr;
+
+        // the floor the game keeps under the grid reaches a little into the nearest cells attached around a friend: what's
+        // on the ground there would be moved to the player's cell
+        bool ByFriend(const TESObjectREFR* ref)
+        {
+            return !g_ours.empty() && ref && ref->parentCell && !ref->parentCell->IsInterior() &&
+                !IsGridCell(CellOf(ref->posX), CellOf(ref->posY));
+        }
+
+        void __fastcall WarpActorHook(void* bound, void*, TESObjectREFR* actor)
+        {
+            if (!ByFriend(actor))
+                g_warpActor(bound, actor);
+        }
+
+        void __fastcall WarpBodyHook(void* bound, void*, void* body, void* moved)
+        {
+            TESObjectREFR* ref = nullptr;
+            if (body && !g_ours.empty())
+                ref = reinterpret_cast<TESObjectREFR*(__cdecl*)(void*)>(layout::kFindCollidableRef)(
+                    reinterpret_cast<void*(__thiscall*)(void*)>(layout::kRigidBodyCollidable)(body));
+            if (!ByFriend(ref))
+                g_warpBody(bound, body, moved);
+        }
+
         bool PatchCall(uintptr_t at, const void* to, uintptr_t expected, void*& original, const char* what)
         {
             auto* p = reinterpret_cast<uint8_t*>(at);
@@ -533,6 +575,21 @@ namespace game
                 layout::kSetPortalGraph, graph, "the cell attach's portal graph call"))
             return false;
         g_setGraph = reinterpret_cast<SetGraphFn>(graph);
+        void* pullIn = nullptr;
+        if (!PatchCall(layout::kPullInOutsideGridCall, reinterpret_cast<const void*>(&PullInHook),
+                layout::kPullInOutsideGrid, pullIn, "the call that pulls in what's outside the grid"))
+            return false;
+        g_pullIn = reinterpret_cast<PullInFn>(pullIn);
+        void* warpActor = nullptr;
+        void* warpBody = nullptr;
+        if (!PatchCall(layout::kFloorWarpActorCall, reinterpret_cast<const void*>(&WarpActorHook),
+                layout::kFloorWarpActor, warpActor, "the floor's call for actors"))
+            return false;
+        g_warpActor = reinterpret_cast<WarpActorFn>(warpActor);
+        if (!PatchCall(layout::kFloorWarpBodyCall, reinterpret_cast<const void*>(&WarpBodyHook),
+                layout::kFloorWarpBody, warpBody, "the floor's call for bodies"))
+            return false;
+        g_warpBody = reinterpret_cast<WarpBodyFn>(warpBody);
         void* fill = nullptr;
         if (!PatchCall(layout::kTesFillGridSlotCall, reinterpret_cast<const void*>(&FillSlotHook),
                 layout::kTesFillGridSlot, fill, "the grid's slot call"))
