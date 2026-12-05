@@ -23,6 +23,14 @@
 #include "crash.h"
 #include "dll_blocker.h"
 #include "dev/commands.h"
+#ifdef NVCOOP_LAB
+#include "dev/test_documents.h"
+#include "dev/test_mute.h"
+#include "dev/focus_input.h"
+#include "dev/look_watch.h"
+#include "dev/rot_watch.h"
+#include "dev/test_window.h"
+#endif
 #include "dev/lab_channel.h"
 #include "dev/dump_game.h"
 #include "dev/reg_watch.h"
@@ -112,6 +120,14 @@
     bool g_loadWatch = false;
     bool g_worldLoaded = false;
     uint32_t g_worldLoadedAt = 0;
+#ifdef NVCOOP_LAB
+    uint16_t g_botMove = 0;   // tests: movement flags our player is given every frame (0: off)
+    uint8_t g_labFakeFlags = 0;   // tests: stance bits added to the pose we send ("fakeflags")
+    uint8_t g_labClearFlags = 0;   // tests: stance bits taken off the pose we send ("clearflags")
+#else
+    constexpr uint8_t g_labFakeFlags = 0;
+    constexpr uint8_t g_labClearFlags = 0;
+#endif
     bool g_waitingForIntro = false;
     bool g_startSoon = false;
     uint32_t g_nextIntroCheck = 0;
@@ -124,6 +140,49 @@
     int g_countdownLeft = 0;
     bool g_travelNoticed = false;
     uint32_t g_travelNoticeUntil = 0;
+#ifdef NVCOOP_LAB
+    bool g_labGoWith = false;              // tests: as if the travel key was pressed
+
+    // tests: the given actors every frame, to NVCoop-rec.csv (both games use this PC's clock)
+    struct FrameRecord
+    {
+        std::vector<uint32_t> refs;
+        uint32_t until = 0;
+        FILE* file = nullptr;
+    } g_record;
+
+    void RecordFrame(uint32_t now)
+    {
+        if (!g_record.file)
+            return;
+        if (coop::IsDue(now, g_record.until))
+        {
+            fclose(g_record.file);
+            g_record.file = nullptr;
+            LOG_INFO("Lab: frame recording done");
+            return;
+        }
+        FILETIME ft;
+        GetSystemTimePreciseAsFileTime(&ft);
+        double ms = ((static_cast<uint64_t>(ft.dwHighDateTime) << 32 | ft.dwLowDateTime) % 864000000000ull) / 10000.0;
+        for (uint32_t ref : g_record.refs)
+        {
+            TESObjectREFR* who = game::LookupRef(ref);
+            coop::Pose at;
+            if (!who || !game::GetPose(who, at))
+                continue;
+            game::SeatState seat = game::ReadSeat(who);
+            float head[3] = {}, pelvis[3] = {};
+            game::BoneWorldPos(who, "Bip01 Head", head);
+            game::BoneWorldPos(who, "Bip01 Pelvis", pelvis);
+            fprintf(g_record.file, "%.1f,%08X,%u,%08X,%u,%.2f,%.2f,%.2f,%.4f,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s\n", ms, ref,
+                seat.phase, seat.seat, seat.index, at.x, at.y, at.z, at.heading, game::AnimAction(who), head[0], head[1],
+                head[2], pelvis[0], pelvis[1], pelvis[2], game::AnimLayersText(who).c_str());
+        }
+    }
+#else
+    constexpr bool g_labGoWith = false;
+#endif
 
     std::string KeyName(int scan)
     {
@@ -1230,6 +1289,9 @@ namespace
                 return;
             }
             g_travelNoticed = g_config.travelMode == 0 && g_coop.SplitZones();
+#ifdef NVCOOP_LAB
+            g_labGoWith = false;
+#endif
             const char* doing = g_travelNoticed ? "the notice is up (their key goes with them)" : "following";
             LOG_INFO("%s went to place %08X; %s", who.c_str(), to.space, doing);
             if (g_travelNoticed)
@@ -1245,7 +1307,10 @@ namespace
             return;
         if (g_travelNoticed)
         {
-            bool go = !game::InMenu() && !game::ChatTyping() && game::IsKeyPressed(g_config.travelKey);
+            bool go = g_labGoWith || (!game::InMenu() && !game::ChatTyping() && game::IsKeyPressed(g_config.travelKey));
+#ifdef NVCOOP_LAB
+            g_labGoWith = false;
+#endif
             if (!go)
             {
                 if (!coop::IsDue(now, g_travelNoticeUntil))
@@ -2021,6 +2086,600 @@ namespace
             return "empty line";
         if (_stricmp(line.c_str(), "status") == 0)
             return LabStatus();
+#ifdef NVCOOP_LAB
+        if (_stricmp(line.c_str(), "menus") == 0)   // which menus are open, top last
+        {
+            char names[300];
+            game::OpenMenus(names, sizeof(names));
+            return names[0] ? names : "none";
+        }
+        if (_strnicmp(line.c_str(), "contents ", 9) == 0 && g_worldLoaded)   // a container's items, unopened
+        {
+            TESObjectREFR* box = game::LookupRef(std::strtoul(line.c_str() + 9, nullptr, 16));
+            std::vector<game::Item> items;
+            if (!box || !game::Contents(box, items))
+                return "contents <ref id, hex>: can't read it";
+            std::string out = std::to_string(items.size()) + " kinds:";
+            char one[48];
+            for (const game::Item& i : items)
+            {
+                std::snprintf(one, sizeof(one), " %08X x%d", i.id, i.count);
+                out += one;
+            }
+            return out.size() > 900 ? out.substr(0, 900) : out;
+        }
+        if (_strnicmp(line.c_str(), "markerset ", 10) == 0 && g_worldLoaded)   // place our custom map marker
+        {
+            float x = 0, y = 0, z = 0;
+            if (std::sscanf(line.c_str() + 10, "%f %f %f", &x, &y, &z) != 3)
+                return "markerset <x> <y> <z>";
+            return game::PlaceMyMarker(x, y, z) ? "custom marker placed: " + g_markers.Describe(g_coop)
+                                                 : std::string("couldn't place the custom marker");
+        }
+        if (_stricmp(line.c_str(), "markerclear") == 0 && g_worldLoaded)   // remove our custom map marker
+        {
+            game::ClearMyMarker();
+            return "custom marker removed: " + g_markers.Describe(g_coop);
+        }
+        if (_stricmp(line.c_str(), "markers") == 0 && g_worldLoaded)   // ours and the others' we show
+            return g_markers.Describe(g_coop);
+        if (_strnicmp(line.c_str(), "give ", 5) == 0 && g_worldLoaded)   // tests: send player N a gift
+        {
+            unsigned id = 0, form = 0;
+            int count = 0;
+            if (std::sscanf(line.c_str() + 5, "%u %x %d", &id, &form, &count) != 3 || id > 255 || count < 1)
+                return "give <player id> <form hex> <count>";
+            return g_coop.GiveItems(static_cast<uint8_t>(id), {net::ItemCount{form, count}}) ? "given" : "not given";
+        }
+        if (_strnicmp(line.c_str(), "tradeopen ", 10) == 0 && g_worldLoaded)   // the trade screen for player N
+        {
+            char* end = nullptr;
+            long id = std::strtol(line.c_str() + 10, &end, 10);
+            if (end == line.c_str() + 10 || id < 0 || id > 255)
+                return "tradeopen <player id>";
+            return g_trade.Open(g_coop, static_cast<int>(id), GetTickCount());
+        }
+        if (_strnicmp(line.c_str(), "standinshot ", 12) == 0)   // as if player N fired M shots
+        {
+            int id = 0, shots = 1;
+            if (std::sscanf(line.c_str() + 12, "%d %d", &id, &shots) < 1 || id < 0 || id > 255)
+                return "standinshot <player id> [shots] [away]";
+            if (line.find(" away") != std::string::npos)   // only put its weapon away (then send shots soon after)
+            {
+                TESObjectREFR* who = g_standIns.Character(static_cast<uint8_t>(id));
+                if (!who)
+                    return "no such player's character";
+                game::SetAlert(who, false);
+                game::SetWeaponOut(who, false);
+                return "putting its weapon away";
+            }
+            g_standIns.Attack(static_cast<uint8_t>(id), static_cast<uint8_t>(shots), false, false);
+            return "sent";
+        }
+        if (_stricmp(line.c_str(), "notes") == 0 && g_worldLoaded)   // how many notes our player has
+        {
+            std::vector<uint32_t> notes = game::PlayerNotes();
+            std::string out = std::to_string(notes.size()) + " notes";
+            char one[16];
+            for (size_t i = 0; i < notes.size() && i < 60; ++i)
+            {
+                std::snprintf(one, sizeof(one), " %08X", notes[i]);
+                out += one;
+            }
+            return out;
+        }
+        if (_stricmp(line.c_str(), "tomainmenu") == 0 && g_worldLoaded)   // as the pause menu's "Main Menu"
+        {
+            reinterpret_cast<void(__cdecl*)()>(0x007D0A70)();   // StartMenu: the pause menu's "Main Menu"
+            return "main menu chosen";
+        }
+        if (_strnicmp(line.c_str(), "weaponout ", 10) == 0 && g_worldLoaded)   // tests: draw / put away
+        {
+            bool out = std::atoi(line.c_str() + 10) != 0;
+            game::SetWeaponOut(game::Player(), out);
+            return out ? "weapon out" : "weapon away";
+        }
+        if (_strnicmp(line.c_str(), "aim ", 4) == 0 && g_worldLoaded)   // our player aims down the sights (tests)
+        {
+            bool on = line.size() > 4 && (line[4] == '1' || _strnicmp(line.c_str() + 4, "on", 2) == 0);
+            TESObjectREFR* who = game::Player();
+            if (size_t sp = line.find(' ', 5); sp != std::string::npos)   // "aim 1 <ref>": a character instead
+                who = game::LookupRef(std::strtoul(line.c_str() + sp + 1, nullptr, 16));
+            if (!who)
+                return "aim 1|0|? [ref id, hex]: no such reference here";
+            if (line[4] != '?')   // "aim ?": only read it
+                game::SetAiming(who, on);
+            return std::string("aiming ") + (game::IsAiming(who) ? "on" : "off");
+        }
+        if (_stricmp(line.c_str(), "groupnames") == 0)   // tests: every animation group's name to the log
+        {
+            std::string all;
+            for (uint16_t g = 0; g < 245; ++g)
+            {
+                if (const char* n = game::PlayableGroupName(g))
+                    all += std::to_string(g) + "=" + n + " ";
+                if (all.size() > 600 || g == 244)
+                {
+                    LOG_INFO("Groups: %s", all.c_str());
+                    all.clear();
+                }
+            }
+            return "logged";
+        }
+        if (_strnicmp(line.c_str(), "revive ", 7) == 0 && g_worldLoaded)   // tests: revive player N
+        {
+            g_coop.Revive(static_cast<uint8_t>(std::atoi(line.c_str() + 7)));
+            return "revive sent";
+        }
+        if (_strnicmp(line.c_str(), "peek ", 5) == 0)   // tests: peek <hex addr> [count]: the bytes there
+        {
+            char* end = nullptr;
+            uintptr_t at = std::strtoul(line.c_str() + 5, &end, 16);
+            int count = (std::max)(1, (std::min)(256, static_cast<int>(std::strtol(end, nullptr, 10))));
+            if (at < 0x00401000 || at + count > 0x01300000)
+                return "out of the game's image";
+            std::string out;
+            char b[4];
+            for (int i = 0; i < count; ++i)
+            {
+                std::snprintf(b, sizeof b, "%02X ", reinterpret_cast<const uint8_t*>(at)[i]);
+                out += b;
+            }
+            LOG_INFO("Peek %08X: %s", static_cast<unsigned>(at), out.c_str());
+            return out;
+        }
+        if (_strnicmp(line.c_str(), "scancalls ", 10) == 0)   // tests: who calls / jumps to an address
+        {
+            uintptr_t target = std::strtoul(line.c_str() + 10, nullptr, 16);
+            auto* base = reinterpret_cast<const uint8_t*>(0x00401000);
+            const size_t size = 0x00E00000 - 0x00401000;
+            std::string hits;
+            int n = 0;
+            for (size_t i = 0; i + 5 < size && n < 40; ++i)
+                if ((base[i] == 0xE8 || base[i] == 0xE9) &&
+                    reinterpret_cast<uintptr_t>(base + i) + 5 + *reinterpret_cast<const int32_t*>(base + i + 1) == target)
+                {
+                    char one[24];
+                    std::snprintf(one, sizeof(one), " %s%08X", base[i] == 0xE8 ? "call@" : "jmp@",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(base + i)));
+                    hits += one;
+                    ++n;
+                }
+            const auto* t = reinterpret_cast<const uint8_t*>(target);
+            char head[64];
+            std::snprintf(head, sizeof(head), "bytes %02X %02X %02X %02X %02X %02X %02X %02X;", t[0], t[1], t[2], t[3],
+                t[4], t[5], t[6], t[7]);
+            // and stored as a pointer (vtables) anywhere in the image
+            auto* words = reinterpret_cast<const uint32_t*>(0x00401000);
+            for (size_t i = 0; i < (0x01300000 - 0x00401000) / 4 && n < 60; ++i)
+                if (!IsBadReadPtr(words + i, 4) && words[i] == target)
+                {
+                    char one[24];
+                    std::snprintf(one, sizeof(one), " ptr@%08X", static_cast<unsigned>(reinterpret_cast<uintptr_t>(words + i)));
+                    hits += one;
+                    ++n;
+                }
+            LOG_INFO("Scan %08X: %s%s", static_cast<unsigned>(target), head, hits.c_str());
+            return "logged";
+        }
+        if (_stricmp(line.c_str(), "pov") == 0 && g_worldLoaded)   // tests: the camera mode
+            return game::IsThirdPerson() ? "third person" : "first person";
+        if ((line == "pov first" || line == "pov third") && g_worldLoaded)   // tests: set the camera mode
+        {
+            game::SetFirstPerson(line == "pov first");
+            return game::IsThirdPerson() ? "third person" : "first person";
+        }
+        if (_strnicmp(line.c_str(), "headyaw ", 8) == 0)   // tests: degrees
+        {
+            game::g_headYawTest = static_cast<float>(std::atof(line.c_str() + 8)) * 0.0174533f;
+            return "head yaw test set";
+        }
+        if (_strnicmp(line.c_str(), "clearflags ", 11) == 0)   // tests
+        {
+            g_labClearFlags = static_cast<uint8_t>(std::strtoul(line.c_str() + 11, nullptr, 16));
+            return "clear stance flags " + std::to_string(g_labClearFlags);
+        }
+        if (_strnicmp(line.c_str(), "fakeflags ", 10) == 0)   // tests: stance bits added to what we send
+        {
+            g_labFakeFlags = static_cast<uint8_t>(std::strtoul(line.c_str() + 10, nullptr, 16));
+            return "fake stance flags " + std::to_string(g_labFakeFlags);
+        }
+        if (_strnicmp(line.c_str(), "block ", 6) == 0 && g_worldLoaded)   // our player blocks (tests)
+        {
+            bool on = line.size() > 6 && line[6] == '1';
+            TESObjectREFR* who = game::Player();
+            if (size_t sp = line.find(' ', 7); sp != std::string::npos)
+                who = game::LookupRef(std::strtoul(line.c_str() + sp + 1, nullptr, 16));
+            if (!who)
+                return "block 1|0 [ref id, hex]: no such reference here";
+            game::SetBlocking(who, on);
+            return std::string("blocking ") + (game::IsBlocking(who) ? "on" : "off");
+        }
+        if ((_strnicmp(line.c_str(), "pelvis ", 7) == 0 || _strnicmp(line.c_str(), "hand ", 5) == 0) && g_worldLoaded)
+        {   // tests: a character's pelvis / right hand bone in the world
+            bool hand = line[0] == 'h' || line[0] == 'H';
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + (hand ? 5 : 7), nullptr, 16));
+            float p[3];
+            if (!ref || !game::BoneWorldPos(ref, hand ? "Bip01 R Hand" : "Bip01 Pelvis", p))
+                return "pelvis <ref id, hex>: no such reference or bone";
+            char out[96];
+            std::snprintf(out, sizeof(out), "pelvis %.1f %.1f %.1f", p[0], p[1], p[2]);
+            return out;
+        }
+        if (_strnicmp(line.c_str(), "bones ", 6) == 0 && g_worldLoaded)   // tests: every bone's world position
+        {
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 6, nullptr, 16));
+            if (!ref)
+                return "bones <ref>: no such reference";
+            LOG_INFO("Bones %08X: %s", game::RefId(ref), game::AllBonesText(ref).c_str());
+            return "logged";
+        }
+        if (_strnicmp(line.c_str(), "headdir ", 8) == 0 && g_worldLoaded)   // tests: where a character's head faces
+        {
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 8, nullptr, 16));
+            const uint8_t* head = ref ? static_cast<const uint8_t*>(game::FindBone(ref, "Bip01 Head")) : nullptr;
+            if (!head)
+                return "headdir <ref>: no such reference or head";
+            const float* m = reinterpret_cast<const float*>(head + 0x68);   // NiAVObject world rotation (3x3, rows)
+            char out[160];
+            std::snprintf(out, sizeof(out), "headdir %.3f %.3f %.3f | %.3f %.3f %.3f | %.3f %.3f %.3f", m[0], m[1], m[2],
+                m[3], m[4], m[5], m[6], m[7], m[8]);
+            return out;
+        }
+        if (_strnicmp(line.c_str(), "shove ", 6) == 0 && g_worldLoaded)   // tests: shove <ref> x y z
+        {
+            char* end = nullptr;
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 6, &end, 16));
+            float x = 0, y = 0, z = 0;
+            if (end)
+                std::sscanf(end, "%f %f %f", &x, &y, &z);
+            return ref ? "shoved " + std::to_string(game::ShoveBody(ref, x, y, z)) + " bodies" : "no such reference";
+        }
+        if (line == "scanrefvars")   // tests
+            return game::ScanRefVars();
+        if (_strnicmp(line.c_str(), "refvars ", 8) == 0)   // tests: refvars <ref>
+        {
+            unsigned ref = 0;
+            std::sscanf(line.c_str() + 8, "%x", &ref);
+            TESObjectREFR* r = game::LookupRef(ref);
+            return r ? game::RefVarsText(r) : "no such reference";
+        }
+        if (_strnicmp(line.c_str(), "refvar ", 7) == 0)   // tests: refvar <ref> <var id> <value>
+        {
+            unsigned ref = 0, var = 0;
+            double v = 0;
+            if (std::sscanf(line.c_str() + 7, "%x %u %lf", &ref, &var, &v) < 3)
+                return "usage: refvar <ref> <var id> <value>";
+            TESObjectREFR* r = game::LookupRef(ref);
+            return r && game::SetRefVar(r, var, v) ? "set" : "no such variable";
+        }
+        if (_strnicmp(line.c_str(), "globals ", 8) == 0)   // dev: globals <file>: dump every global
+            return std::to_string(game::DumpGlobals(line.c_str() + 8)) + " globals written";
+        if (_stricmp(line.c_str(), "leave") == 0)   // tests: leave the session, staying in game (a host ends it: co-op off)
+        {
+            if (g_coop.GetRole() == coop::Role::None)
+                return "not in co-op";
+            g_coop.Stop();
+            return "left";
+        }
+        if (_stricmp(line.c_str(), "join") == 0)   // tests: and joins again, in game
+            return g_coop.GetRole() == coop::Role::None && ConnectToHost(false) ? "joining" : "couldn't connect";
+        if (_strnicmp(line.c_str(), "questvars ", 10) == 0)   // tests: questvars <quest id>
+        {
+            unsigned q = 0;
+            std::sscanf(line.c_str() + 10, "%x", &q);
+            return game::QuestVarsText(q);
+        }
+        if (_strnicmp(line.c_str(), "questvar ", 9) == 0)   // tests: questvar <quest id> <var id> <value>
+        {
+            unsigned q = 0, var = 0;
+            double v = 0;
+            if (std::sscanf(line.c_str() + 9, "%x %u %lf", &q, &var, &v) < 3)
+                return "usage: questvar <quest id> <var id> <value>";
+            return game::SetQuestVar(q, var, v) ? "set" : "no such variable";
+        }
+        if (_strnicmp(line.c_str(), "objectives ", 11) == 0)   // tests: a quest's open objectives
+        {
+            // "id|text|target ref,door,door;target ref ... || ..." for each objective shown and not yet completed: what a
+            // player's quest markers point at (TESQuest +0x4C objectives; BGSQuestObjective: id +4, text +8, targets
+            // +0x14, status +0x20; Target: ref +0xC, teleport links +0x24 / count +0x28, 0x10 each)
+            unsigned id = 0;
+            std::sscanf(line.c_str() + 11, "%x", &id);
+            const uint8_t* quest = reinterpret_cast<const uint8_t*>(game::LookupForm(id));
+            if (!quest || reinterpret_cast<const TESForm*>(quest)->typeID != kFormType_TESQuest)
+                return "no such quest";
+            std::string out;
+            struct Node { const uint8_t* data; const Node* next; };
+            int guard = 0;
+            for (const Node* n = reinterpret_cast<const Node*>(quest + 0x4C); n && guard < 200; n = n->next, ++guard)
+            {
+                const uint8_t* o = n->data;
+                if (!o || *reinterpret_cast<const uint8_t* const*>(o + 0x10) != quest)
+                    continue;   // a local variable, not an objective
+                uint32_t status = *reinterpret_cast<const uint32_t*>(o + 0x20);
+                if (!(status & 1) || (status & 2))
+                    continue;
+                const char* text = *reinterpret_cast<const char* const*>(o + 0x08);
+                char head[32];
+                std::snprintf(head, sizeof(head), "%u|", *reinterpret_cast<const uint32_t*>(o + 0x04));
+                out += head + std::string(text ? text : "") + "|";
+                int tg = 0;
+                for (const Node* t = reinterpret_cast<const Node*>(o + 0x14); t && tg < 16; t = t->next, ++tg)
+                {
+                    const uint8_t* target = t->data;
+                    if (!target)
+                        continue;
+                    auto* ref = *reinterpret_cast<TESObjectREFR* const*>(target + 0x0C);
+                    char one[16];
+                    std::snprintf(one, sizeof(one), "%08X", ref ? game::RefId(ref) : 0u);
+                    out += one;
+                    const uint8_t* links = *reinterpret_cast<const uint8_t* const*>(target + 0x24);
+                    uint32_t count = *reinterpret_cast<const uint32_t*>(target + 0x28);
+                    for (uint32_t i = 0; links && i < count && i < 8; ++i)
+                        if (auto* door = *reinterpret_cast<TESObjectREFR* const*>(links + i * 0x10))
+                        {
+                            std::snprintf(one, sizeof(one), ",%08X", game::RefId(door));
+                            out += one;
+                        }
+                    out += ";";
+                }
+                out += " || ";
+            }
+            return out.empty() ? "none" : out;
+        }
+        if (line == "dialogtiles")   // tests: the open conversation menu's tiles: name and string
+        {
+            const uint8_t* menu = *reinterpret_cast<const uint8_t* const*>(0x011D9510);   // DialogMenu*
+            const uint8_t* root = menu ? *reinterpret_cast<const uint8_t* const*>(menu + 0x04) : nullptr;
+            if (!root)
+                return "no conversation open";
+            std::string out;
+            std::function<void(const uint8_t*, int, const std::string&)> walk = [&](const uint8_t* t, int depth,
+                const std::string& path) {
+                if (!t || depth > 7 || out.size() > 6000)
+                    return;
+                const char* name = *reinterpret_cast<const char* const*>(t + 0x20);
+                std::string me = path + "/" + (name ? name : "?");
+                const uint8_t* const* values = *reinterpret_cast<const uint8_t* const* const*>(t + 0x14);
+                uint32_t count = *reinterpret_cast<const uint32_t*>(t + 0x18);
+                for (uint32_t i = 0; values && i < count && i < 128; ++i)
+                    if (values[i] && *reinterpret_cast<const uint32_t*>(values[i]) == 0xFC4)
+                        if (const char* str = *reinterpret_cast<const char* const*>(values[i] + 0x0C); str && *str)
+                            out += me + " = " + std::string(str).substr(0, 80) + " | ";
+                int index = 0;
+                for (const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(t + 0x04); node && index < 64;
+                     node = *reinterpret_cast<const uint8_t* const*>(node), ++index)
+                    walk(*reinterpret_cast<const uint8_t* const*>(node + 0x08), depth + 1, me);
+            };
+            walk(root, 0, "");
+            LOG_INFO("Lab: dialog tiles: %s", out.c_str());
+            return out.empty() ? "no strings" : out;
+        }
+        if (_strnicmp(line.c_str(), "botauto ", 8) == 0)   // tests: the player's own auto-move on/off
+        {
+            auto* player = reinterpret_cast<uint8_t*>(game::Player());
+            if (!player)
+                return "no player";
+            player[0x652] = line[8] == '1' ? 1 : 0;   // PlayerCharacter::autoMove
+            return std::string("auto-move ") + (player[0x652] ? "on" : "off");
+        }
+        if (_strnicmp(line.c_str(), "botmove ", 8) == 0)   // tests: botmove <movement flags, hex> (0 stops)
+        {
+            unsigned flags = 0;
+            std::sscanf(line.c_str() + 8, "%x", &flags);
+            g_botMove = static_cast<uint16_t>(flags);
+            return "bot move " + std::to_string(flags);
+        }
+        if (_strnicmp(line.c_str(), "watchrot ", 9) == 0)   // tests: who writes a ref's facing: watchrot <ref> | stop
+        {
+            if (line.find("stop") != std::string::npos)
+                return dev::RotWatchStop();
+            unsigned ref = 0;
+            std::sscanf(line.c_str() + 9, "%x", &ref);
+            uintptr_t at = game::FacingAddress(ref);
+            if (!at)
+                return "no such ref";
+            return dev::RotWatchStart(at);
+        }
+        if (_strnicmp(line.c_str(), "ikwhy ", 6) == 0 && g_worldLoaded)   // tests: why the look IK is let run or not
+        {
+            // Actor_UpdateRagdollAnimState (0x008BD342) lets the look IK run only when none of these is true
+            TESObjectREFR* r = game::LookupRef(std::strtoul(line.c_str() + 6, nullptr, 16));
+            if (!r || !game::IsActor(r))
+                return "ikwhy <ref>: not an actor";
+            void** vt = *reinterpret_cast<void***>(r);
+            uint8_t* ctrl = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(r) + 0xAC);
+            int v214 = reinterpret_cast<int(__thiscall*)(void*)>(vt[0x214 / 4])(r);
+            int v364 = reinterpret_cast<uint8_t(__thiscall*)(void*)>(vt[0x364 / 4])(r);
+            int c78 = ctrl ? reinterpret_cast<uint8_t(__thiscall*)(void*)>(0x00C78090)(ctrl) : -1;
+            char out[160];
+            std::snprintf(out, sizeof(out), "vt214 %d (%p) vt364 %d (%p) ctrlC78090 %d | 21f %d 220 %d 222 %d", v214,
+                vt[0x214 / 4], v364, vt[0x364 / 4], c78, ctrl ? ctrl[0x21F] : -1, ctrl ? ctrl[0x220] : -1,
+                ctrl ? ctrl[0x222] : -1);
+            std::string text = out;
+            // the look IK chains (+0x22C, 0xD0 each, count +0x230; each starts with the chain's data): its three bones
+            // (indices +0x14 / +0x16 / +0x18 into the bone list +0xA4, count +0xA8) and their scene flags (+0x30)
+            if (ctrl)
+            {
+                int chains = *reinterpret_cast<int*>(ctrl + 0x230);
+                uint8_t* list = *reinterpret_cast<uint8_t**>(ctrl + 0x22C);
+                void** bones = *reinterpret_cast<void***>(ctrl + 0xA4);
+                uint32_t count = *reinterpret_cast<uint32_t*>(ctrl + 0xA8);
+                for (int i = 0; i < chains && i < 4 && list; ++i)
+                    for (int k : {0x14, 0x16, 0x18})
+                    {
+                        uint8_t* chain = *reinterpret_cast<uint8_t**>(list + i * 0xD0);   // each entry starts with it
+                        short index = chain ? *reinterpret_cast<short*>(chain + k) : -1;
+                        uint8_t* bone = index >= 0 && static_cast<uint32_t>(index) < count ?
+                            static_cast<uint8_t*>(bones[index]) : nullptr;
+                        char b[96];
+                        std::snprintf(b, sizeof(b), " | chain %d bone %d %s %p flags %08X", i, index,
+                            bone ? *reinterpret_cast<const char* const*>(bone + 8) : "-", bone,
+                            bone ? *reinterpret_cast<uint32_t*>(bone + 0x30) : 0);
+                        text += b;
+                    }
+            }
+            return text;
+        }
+        if (_strnicmp(line.c_str(), "watchaddr ", 10) == 0)   // tests: watchaddr <hex address>: who writes those 4 bytes
+            return dev::LookWatchStart(std::strtoul(line.c_str() + 10, nullptr, 16) & ~3u);
+        if (_strnicmp(line.c_str(), "watchlook ", 10) == 0)   // tests: watchlook <ref> [offset hex] | watchlook stop
+        {
+            if (line.find("stop") != std::string::npos)
+                return dev::LookWatchStop();
+            unsigned ref = 0, offset = 0xD8;   // default: the look target's height
+            std::sscanf(line.c_str() + 10, "%x %x", &ref, &offset);
+            TESObjectREFR* r = game::LookupRef(ref);
+            uint8_t* ctrl = r && game::IsActor(r) ? *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(r) + 0xAC) : nullptr;
+            if (!ctrl)
+                return "no ragdoll controller";
+            return dev::LookWatchStart(reinterpret_cast<uintptr_t>(ctrl + (offset & ~3u)));   // 4 aligned bytes
+        }
+        if (_strnicmp(line.c_str(), "headset ", 8) == 0)   // tests: write the look target, read it back at once
+        {
+            unsigned ref = 0;
+            float pitch = 0.8f;
+            std::sscanf(line.c_str() + 8, "%x %f", &ref, &pitch);
+            TESObjectREFR* r = game::LookupRef(ref);
+            if (!r || !game::IsActor(r))
+                return "no such character";
+            return game::HeadSetTest(r, pitch);
+        }
+        if (_strnicmp(line.c_str(), "ctrlbyte ", 9) == 0)   // tests: ctrlbyte <ref> <offset hex> <value>
+        {
+            unsigned ref = 0, off = 0, val = 0;
+            if (std::sscanf(line.c_str() + 9, "%x %x %u", &ref, &off, &val) < 3 || off >= 0x290)
+                return "usage: ctrlbyte <ref> <offset> <value>";
+            TESObjectREFR* r = game::LookupRef(ref);
+            uint8_t* ctrl = r && game::IsActor(r) ? *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(r) + 0xAC) : nullptr;
+            if (!ctrl)
+                return "no ragdoll controller";
+            ctrl[off] = static_cast<uint8_t>(val);
+            return "set";
+        }
+        if (_strnicmp(line.c_str(), "resetanim ", 10) == 0)   // tests: resetanim <ref> <how 1-3>
+        {
+            unsigned ref = 0;
+            int how = 3;
+            std::sscanf(line.c_str() + 10, "%x %d", &ref, &how);
+            TESObjectREFR* r = game::LookupRef(ref);
+            if (!r)
+                return "no such reference";
+            game::ResetAnimation(r, how);
+            return "reset";
+        }
+        if (_strnicmp(line.c_str(), "seqf ", 5) == 0)   // tests: seqf <ref> <part> <offset hex> [value]
+        {
+            char part[64] = {};
+            unsigned ref = 0, offset = 0;
+            float value = 0;
+            int n = std::sscanf(line.c_str() + 5, "%x %63s %x %f", &ref, part, &offset, &value);
+            TESObjectREFR* r = n >= 3 ? game::LookupRef(ref) : nullptr;
+            return r ? game::SequenceFloats(r, part, offset, n >= 4 ? &value : nullptr) : "usage: seqf <ref> <part> <offset> [value]";
+        }
+        if (_strnicmp(line.c_str(), "pipfreeze ", 10) == 0)   // tests: ms after the start the arm is up
+        {
+            game::g_pipFreezeMs = static_cast<uint32_t>(std::atoi(line.c_str() + 10));
+            return "pip freeze set";
+        }
+        if (_strnicmp(line.c_str(), "restartdelay ", 13) == 0)   // tests
+        {
+            game::Puppet::m_restartDelay = static_cast<uint32_t>(std::atoi(line.c_str() + 13));
+            return "restart delay set";
+        }
+        if (_strnicmp(line.c_str(), "dupcut ", 7) == 0 && g_worldLoaded)   // tests: a second piece of a gone limb
+        {
+            char* end = nullptr;
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 7, &end, 16));
+            int limb = end ? std::atoi(end) : -1;
+            game::g_labCutAgain = true;
+            bool cut = ref && game::CutLimb(ref, limb, false);
+            game::g_labCutAgain = false;
+            return cut ? "cut again" : "couldn't";
+        }
+        if (_strnicmp(line.c_str(), "limbpieces ", 11) == 0 && g_worldLoaded)   // tests: doubled limbs?
+        {
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 11, nullptr, 16));
+            return ref ? game::LimbPiecesText(ref) : "no such reference";
+        }
+        if (_strnicmp(line.c_str(), "bodynodes ", 10) == 0 && g_worldLoaded)   // tests
+        {
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 10, nullptr, 16));
+            if (ref)
+                LOG_INFO("BodyNodes %08X: %s", game::RefId(ref), game::BodyNodesText(ref).c_str());
+            return ref ? "logged" : "no such reference";
+        }
+        if (_strnicmp(line.c_str(), "fakegrab ", 9) == 0)   // tests: as if our player held this body
+        {
+            game::g_labFakeGrab = std::strtoul(line.c_str() + 9, nullptr, 16);
+            return "fake grab set";
+        }
+        if (_strnicmp(line.c_str(), "cutlimb ", 8) == 0 && g_worldLoaded)   // tests: cutlimb <ref> <limb>
+        {
+            char* end = nullptr;
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 8, &end, 16));
+            int limb = -1, explode = 0;
+            if (end)
+                std::sscanf(end, "%d %d", &limb, &explode);
+            return ref && game::CutLimb(ref, limb, explode != 0) ? "cut" : "couldn't cut";
+        }
+        if (_strnicmp(line.c_str(), "headik ", 7) == 0)   // tests: headik <ref>: the look IK's flags
+        {
+            auto* ref = game::LookupRef(static_cast<uint32_t>(std::strtoul(line.c_str() + 7, nullptr, 16)));
+            return game::HeadLookText(ref);
+        }
+        if (_strnicmp(line.c_str(), "headlook ", 9) == 0)   // tests: stand-ins' head look on / off
+        {
+            game::g_headLook = std::atoi(line.c_str() + 9) != 0;
+            return game::g_headLook ? "head look on" : "head look off";
+        }
+        if (_strnicmp(line.c_str(), "headaxis ", 9) == 0)   // tests: axis [sign]
+        {
+            game::g_headAxis = std::atoi(line.c_str() + 9);
+            return "head axis " + std::to_string(game::g_headAxis);
+        }
+        if (_strnicmp(line.c_str(), "crouchbase ", 11) == 0)   // tests
+        {
+            game::g_crouchBaseWeight = static_cast<float>(std::atof(line.c_str() + 11));
+            return "crouch base weight set";
+        }
+        if (_strnicmp(line.c_str(), "aimseq ", 7) == 0 && g_worldLoaded)   // tests
+        {
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 7, nullptr, 16));
+            if (!ref)
+                return "aimseq <ref>: no such reference";
+            game::LogAimSequences(ref);
+            game::LogAimPriorities(ref);
+            return "logged";
+        }
+        if (_strnicmp(line.c_str(), "anims ", 6) == 0 && g_worldLoaded)   // log a character's animation layers
+        {
+            uint32_t id = std::strtoul(line.c_str() + 6, nullptr, 16);
+            TESObjectREFR* ref = id ? game::LookupRef(id) : nullptr;
+            if (!ref)
+                return "anims <ref id, hex>: no such reference here";
+            game::LogAnims(ref);
+            return "logged (NVCoop.log: Anims of)";
+        }
+        if (_strnicmp(line.c_str(), "aimslots ", 9) == 0 && g_worldLoaded)   // log a character's aim slots
+        {
+            uint32_t id = std::strtoul(line.c_str() + 9, nullptr, 16);
+            TESObjectREFR* ref = id ? game::LookupRef(id) : nullptr;
+            if (!ref)
+                return "aimslots <ref id, hex>: no such reference here";
+            game::LogAimSlots(ref);
+            return "logged (NVCoop.log: Aim slots)";
+        }
+        if (_stricmp(line.c_str(), "guards") == 0)   // how often our crash guards kicked in
+            return "havok null-clip skips: " + std::to_string(game::HavokClipSkips());
+        if (_stricmp(line.c_str(), "closemenu") == 0)   // close the top menu (popups, messages)
+        {
+            if (!game::InMenu())
+                return "no menu open";
+            game::CloseMenu();
+            return "closed";
+        }
+#endif
         if (line.compare(0, 11, "killcopies ") == 0 && g_coop.GetRole() == coop::Role::Friend)
         {
             int wanted = std::atoi(line.c_str() + 11);
@@ -2036,6 +2695,18 @@ namespace
                 }
             return "killed " + std::to_string(killed) + " copies here";
         }
+#ifdef NVCOOP_LAB
+        if (line.compare(0, 10, "friendhit ") == 0 && g_coop.GetRole() == coop::Role::Friend &&
+            line.find(' ', 10) != std::string::npos)   // tests: friendhit <damage> <host ref>: any NPC
+        {
+            float dmg = 0;
+            unsigned target = 0;
+            if (std::sscanf(line.c_str() + 10, "%f %x", &dmg, &target) != 2 || !target)
+                return "friendhit <damage> <host ref>";
+            g_coop.ReportHit(target, dmg);
+            return "hit the host's " + std::to_string(target);
+        }
+#endif
         if (line.compare(0, 10, "friendhit ") == 0 && g_coop.GetRole() == coop::Role::Friend)
         {
             std::vector<TESObjectREFR*> actors;
@@ -2067,6 +2738,166 @@ namespace
             PickSwitches(coop::SaveModeFromButton(line[5] - '0'));
             return coop::Describe(g_ourMode);
         }
+#ifdef NVCOOP_LAB
+        if (_strnicmp(line.c_str(), "restock ", 8) == 0 && g_worldLoaded)   // tests: restock <ref> [0|1]
+        {
+            char* end = nullptr;
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 8, &end, 16));
+            int leveledOnly = end ? std::atoi(end) : 0;
+            if (!ref)
+                return "no such reference";
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*, bool)>(0x00574920)(ref, leveledOnly != 0);
+            return "restocked";
+        }
+        if (_strnicmp(line.c_str(), "holdparts ", 10) == 0)   // tests: 1 puppet, 2 ghost/combat, 3 both
+        {
+            game::Npcs::s_labHoldParts = std::atoi(line.c_str() + 10);
+            return "hold parts " + std::to_string(game::Npcs::s_labHoldParts);
+        }
+        if (line.compare(0, 12, "playinganims") == 0)   // tests: playinganims [ref]: what an actor plays
+        {
+            unsigned id = 0;
+            std::sscanf(line.c_str() + 12, "%x", &id);
+            return game::PlayingAnimNames(id ? game::LookupRef(id) : game::Player());
+        }
+        if (line.compare(0, 8, "killref ") == 0)   // tests: killref <ref hex>: the mod's own kill
+        {
+            TESObjectREFR* who = game::LookupRef(std::strtoul(line.c_str() + 8, nullptr, 16));
+            if (!who || !game::IsActor(who))
+                return "no such actor";
+            game::Kill(who);
+            return "killed";
+        }
+        if (line.compare(0, 8, "sayline ") == 0)   // tests: sayline <info hex> <host's speaker hex> [end]
+        {
+            unsigned info = 0, speaker = 0;
+            char end[8] = {};
+            if (std::sscanf(line.c_str() + 8, "%x %x %7s", &info, &speaker, end) < 2)
+                return "sayline <info hex> <speaker hex> [end]";
+            return game::Dialogue::LabSay(info, std::strcmp(end, "end") == 0, speaker);
+        }
+        if (line == "census")   // tests: the actors near us, as the host knows them
+        {
+            std::vector<TESObjectREFR*> actors;
+            game::NearbyActors(actors);
+            std::string out;
+            char one[64];
+            for (TESObjectREFR* a : actors)
+            {
+                if (a == game::Player() || g_standIns.IsStandIn(a))
+                    continue;
+                uint32_t id = game::RefId(a);
+                if (uint32_t host = g_npcs.HostRefOf(id))
+                    id = host;
+                coop::Pose at;
+                if (!game::GetPose(a, at))
+                    continue;
+                std::snprintf(one, sizeof(one), "%08X,%d,%d,%.0f,%.0f ", id, game::IsDead(a) ? 0 : 1,
+                    game::IsEnabled(a) && game::Is3DLoaded(a) ? 1 : 0, at.x, at.y);
+                out += one;
+            }
+            return out.empty() ? "none" : out;
+        }
+        if (line == "travelnotice")   // tests: is the "press the key to go with them" notice up
+            return g_hasTravel && g_travelNoticed ? "up" : "none";
+        if (line == "gowith")   // tests: as if the travel key was pressed
+        {
+            if (!g_travelNoticed)
+                return "no travel notice up";
+            g_labGoWith = true;
+            return "going";
+        }
+        if (line.compare(0, 5, "drag ") == 0)   // tests: drag <player id> on|off
+        {
+            unsigned id = 0;
+            char how[8] = {};
+            if (std::sscanf(line.c_str() + 5, "%u %7s", &id, how) != 2 || id > 255)
+                return "drag <player id> on|off";
+            g_coop.Drag(static_cast<uint8_t>(id), std::strcmp(how, "on") == 0);
+            return std::string("drag ") + how;
+        }
+        if (line.compare(0, 8, "noshare ") == 0)   // tests: noshare <ref hex>|off
+        {
+            game::Npcs::s_labNoShare = static_cast<uint32_t>(std::strtoul(line.c_str() + 8, nullptr, 16));
+            return "noshare " + std::to_string(game::Npcs::s_labNoShare);
+        }
+        if (line == "holds on" || line == "holds off")   // tests
+        {
+            game::Npcs::s_labNoHolds = line == "holds off";
+            return line;
+        }
+        if (line == "grouptravel on" || line == "grouptravel off")   // tests: place players apart
+        {
+            g_coop.SetGroupTravel(line == "grouptravel on");
+            return line == "grouptravel on" ? "group travel on" : "group travel off";
+        }
+        if (_strnicmp(line.c_str(), "colfilter ", 10) == 0 && g_worldLoaded)   // tests: colfilter <ref>: it and our player
+        {
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 10, nullptr, 16));
+            return "it: " + (ref ? game::ControllerFilterText(ref) : std::string("no ref")) + " | player: " +
+                game::ControllerFilterText(game::Player());
+        }
+        if (line == "collide on" || line == "collide off" || line == "collide")   // tests: the host's PlayersCollide
+        {
+            if (line != "collide")
+                g_config.playersCollide = line == "collide on";
+            return g_coop.PlayersCollide() ? "players collide" : "players pass through";
+        }
+        if (line.size() == 12 && line.compare(0, 11, "travelmode ") == 0 && line[11] >= '0' && line[11] <= '2')
+        {
+            g_config.travelMode = line[11] - '0';   // tests: When Another Player Travels (notice, always, off)
+            return "travel mode " + line.substr(11);
+        }
+        if (_strnicmp(line.c_str(), "rolled ", 7) == 0)   // tests: rolled <ref hex>: its base and leveled pick
+        {
+            TESObjectREFR* r = game::LookupRef(std::strtoul(line.c_str() + 7, nullptr, 16));
+            if (!r)
+                return "no such reference";
+            game::BaseInfo b = game::DescribeBase(r);
+            char out[96];
+            std::snprintf(out, sizeof(out), "base %08X list %08X pick %08X", b.base, b.leveledBase, b.leveledActor);
+            return out;
+        }
+        if (_strnicmp(line.c_str(), "reroll ", 7) == 0)   // tests: reroll <ref hex> <pick hex>
+        {
+            char* end = nullptr;
+            TESObjectREFR* r = game::LookupRef(std::strtoul(line.c_str() + 7, &end, 16));
+            uint32_t pick = end ? std::strtoul(end, nullptr, 16) : 0;
+            return r && game::RerollTo(r, pick) ? "rerolled" : "couldn't";
+        }
+        if (line == "hiddenmarkers")   // tests: map markers not on our map yet (up to 10)
+        {
+            std::string out;
+            for (TESObjectREFR* m : game::MapMarkers())
+                if (!game::MarkerShown(m) && out.size() < 10 * 9)
+                {
+                    char one[16];
+                    std::snprintf(one, sizeof(one), "%08X ", game::RefId(m));
+                    out += one;
+                }
+            return out.empty() ? "none" : out;
+        }
+        if (_strnicmp(line.c_str(), "markerstate ", 12) == 0)   // tests: markerstate <hex>: shown / travel
+        {
+            TESObjectREFR* m = game::LookupRef(std::strtoul(line.c_str() + 12, nullptr, 16));
+            if (!m)
+                return "no such reference";
+            return std::string("shown ") + (game::MarkerShown(m) ? "1" : "0") + " travel " +
+                (game::CanTravelTo(m) ? "1" : "0");
+        }
+        if (line == "farareas on" || line == "farareas off")   // tests: the host's Areas Around Far Friends
+        {
+            g_config.farAreas = line == "farareas on";
+            return g_config.farAreas ? "far areas on" : "far areas off";
+        }
+        if (_strnicmp(line.c_str(), "runs ", 5) == 0)   // tests: is this place one our game runs for a friend
+            return game::IsFarInterior(std::strtoul(line.c_str() + 5, nullptr, 16)) ? "yes" : "no";
+        if (line == "ownactivate")   // tests: the next conversation counts as our player's own
+        {
+            game::Dialogue::LabOwnActivate();
+            return "own activation";
+        }
+#endif
         if (line == "talk on" || line == "talk off")
         {
             g_labTalking = line == "talk on";
@@ -2102,6 +2933,131 @@ namespace
             AnswerJoinAsk(line == "approve yes");
             return "answered";
         }
+#ifdef NVCOOP_LAB
+        if (_strnicmp(line.c_str(), "seatpose ", 9) == 0)
+        {
+            TESObjectREFR* who = game::LookupRef(static_cast<uint32_t>(std::strtoul(line.c_str() + 9, nullptr, 16)));
+            coop::Pose at;
+            if (!who || !g_worldLoaded || !game::GetPose(who, at))
+                return "no such actor";
+            game::SeatState seat = game::ReadSeat(who);
+            char out[128];
+            std::snprintf(out, sizeof(out), "%u %08X %u %.1f %.1f %.1f %.1f", seat.phase, seat.seat, seat.index, at.x,
+                at.y, at.z, at.heading);
+            return out;
+        }
+        if (_strnicmp(line.c_str(), "idle ", 5) == 0)
+        {
+            // idle REF IDLE: the actor plays that idle (as copies are made to)
+            char* end = nullptr;
+            uint32_t ref = static_cast<uint32_t>(std::strtoul(line.c_str() + 5, &end, 16));
+            uint32_t idle = static_cast<uint32_t>(std::strtoul(end, nullptr, 16));
+            TESObjectREFR* who = ref == 0x14 ? game::Player() : game::LookupRef(ref);
+            return who && g_worldLoaded && game::PlayIdle(who, idle) ? "playing" : "couldn't";
+        }
+        if (_strnicmp(line.c_str(), "playingidle ", 12) == 0)
+        {
+            uint32_t ref = static_cast<uint32_t>(std::strtoul(line.c_str() + 12, nullptr, 16));
+            TESObjectREFR* who = ref == 0x14 ? game::Player() : game::LookupRef(ref);
+            char out[16];
+            std::snprintf(out, sizeof(out), "%08X", who && g_worldLoaded ? game::PlayingIdle(who) : 0);
+            return out;
+        }
+        if (_strnicmp(line.c_str(), "knockstate ", 11) == 0)
+        {
+            TESObjectREFR* who = game::LookupRef(static_cast<uint32_t>(std::strtoul(line.c_str() + 11, nullptr, 16)));
+            return who && g_worldLoaded ? std::to_string(game::KnockedState(who)) : "-1";
+        }
+        if (_strnicmp(line.c_str(), "knock ", 6) == 0)
+        {
+            TESObjectREFR* who = game::LookupRef(static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16)));
+            if (!who || !g_worldLoaded)
+                return "no such actor";
+            game::KnockOver(who);
+            return "pushed";
+        }
+        if (line == "cellnpcs")
+            return game::CellActorsText();
+        if (line == "cellfurn")
+            return game::CellActorsText(true);
+        if (_strnicmp(line.c_str(), "findidle ", 9) == 0)
+            return game::FindIdlesText(line.c_str() + 9);
+        if (_strnicmp(line.c_str(), "push ", 5) == 0)
+        {
+            // push REF FORCE: as our player pushes it (a tip, a shove): from where we stand
+            char* end = nullptr;
+            TESObjectREFR* who = game::LookupRef(static_cast<uint32_t>(std::strtoul(line.c_str() + 5, &end, 16)));
+            float force = static_cast<float>(std::strtod(end, nullptr));
+            coop::Pose me;
+            if (!who || !g_worldLoaded || !game::GetPose(game::Player(), me))
+                return "no such actor";
+            return game::PushAs(who, me.x, me.y, me.z, force > 0 ? force : 36.0f) ? "pushed" : "couldn't";
+        }
+        if (_strnicmp(line.c_str(), "key ", 4) == 0)
+        {
+            // key down|up|tap SCAN [ms]: a key (DIK scan code, decimal) as if pressed, in front or not
+            char how[8] = {};
+            unsigned scan = 0, ms = 120;
+            if (std::sscanf(line.c_str() + 4, "%7s %u %u", how, &scan, &ms) < 2 || scan > 255)
+                return "key down|up|tap SCAN [ms]";
+            bool tap = _stricmp(how, "tap") == 0;
+            dev::HoldKey(static_cast<uint8_t>(scan), tap || _stricmp(how, "down") == 0, tap ? ms : 0);
+            return "ok";
+        }
+        if (_strnicmp(line.c_str(), "rec ", 4) == 0)
+        {
+            // rec REF[,REF...] SECONDS
+            if (g_record.file)
+                fclose(g_record.file);
+            g_record = FrameRecord{};
+            const char* p = line.c_str() + 4;
+            char* end = nullptr;
+            for (uint32_t ref; (ref = std::strtoul(p, &end, 16)) != 0; p = end + (*end == ',' ? 1 : 0))
+            {
+                g_record.refs.push_back(ref);
+                if (*end != ',')
+                    break;
+            }
+            float seconds = static_cast<float>(std::strtod(end, nullptr));
+            if (g_record.refs.empty() || seconds <= 0)
+                return "rec REF[,REF...] SECONDS";
+            g_record.until = GetTickCount() + static_cast<uint32_t>(seconds * 1000);
+            g_record.file = fopen("NVCoop-rec.csv", "w");
+            return g_record.file ? "recording" : "can't open NVCoop-rec.csv";
+        }
+        if (_strnicmp(line.c_str(), "placeuse ", 9) == 0 && g_worldLoaded)   // tests: placeuse <base hex> [kill]
+        {
+            uint32_t base = static_cast<uint32_t>(std::strtoul(line.c_str() + 9, nullptr, 16));
+            TESObjectREFR* made = game::PlaceAndUse(base, line.find(" kill") != std::string::npos);
+            char out[64];
+            std::snprintf(out, sizeof(out), made ? "made %08X" : "couldn't", made ? game::RefId(made) : 0);
+            return out;
+        }
+        if (_strnicmp(line.c_str(), "reporthit ", 10) == 0)   // tests: reporthit <ref hex> <damage> <killed 0|1>
+        {
+            unsigned ref = 0, killed = 0;
+            float damage = 0;
+            if (std::sscanf(line.c_str() + 10, "%x %f %u", &ref, &damage, &killed) != 3)
+                return "reporthit <ref hex> <damage> <killed 0|1>";
+            g_coop.ReportHit(ref, damage, killed != 0);
+            return "sent";
+        }
+        if (_strnicmp(line.c_str(), "clearspot ", 10) == 0)   // tests: clear an actor's seat spot
+        {
+            TESObjectREFR* who = game::LookupRef(static_cast<uint32_t>(std::strtoul(line.c_str() + 10, nullptr, 16)));
+            return who && game::ClearSeatSpot(who) ? "cleared" : "no such actor";
+        }
+        if (_strnicmp(line.c_str(), "getup ", 6) == 0)   // tests: the copies' get-up, on any NPC
+        {
+            TESObjectREFR* who = game::LookupRef(static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16)));
+            if (!who || !g_worldLoaded)
+                return "no such actor";
+            char out[96];
+            std::snprintf(out, sizeof(out), "phase %u, idle %08X", game::ReadSeat(who).phase, game::PlayingIdle(who));
+            game::GetUpLikeHost(who);
+            return out;
+        }
+#endif
         if (line == "sit" || _strnicmp(line.c_str(), "sit ", 4) == 0)
         {
             TESObjectREFR* who = line == "sit" ? game::Player() :
@@ -2424,6 +3380,27 @@ namespace
 
     void EveryFrame()
     {
+        // test copies: only when the pause menu is alone; closing the top menu during a conversation
+        // closes the conversation instead and leaves the game stuck in menu mode
+#ifdef NVCOOP_LAB
+        static uint32_t s_talkedAt = 0;
+        if (g_worldLoaded && game::InDialogue())
+            s_talkedAt = GetTickCount();
+        if (g_worldLoaded && dev::FocusInputFrame(game::MenuOpen(1013)) && game::OnlyPauseMenuUp() &&
+            GetTickCount() - s_talkedAt > 3000)
+        {
+            // closed with Esc: CloseActiveMenu left the game in menu mode
+            static uint32_t s_escAt = 0;
+            if (GetTickCount() - s_escAt > 1500)
+            {
+                s_escAt = GetTickCount();
+                static int s_closed = 0;
+                if (s_closed++ < 20)
+                    LOG_INFO("Focus input: closed the pause menu that switching windows opened");
+                dev::HoldKey(0x01, true, 80);   // DIK_ESCAPE
+            }
+        }
+#endif
         WatchHitches();
         if (g_lab.Running())
             RunLabLines();
@@ -2441,6 +3418,11 @@ namespace
             game::KeepVatsFeel();
         if (g_config.borderless)
             display::Update();
+#ifdef NVCOOP_LAB
+        if (g_config.testWindow)
+            dev::KeepTestWindowAside();
+        dev::KeepTestMuted();   // TestMute=1
+#endif
         game::InstallPathAvoidFix();
         game::InstallHavokClipFix();
         if (g_worldLoaded && !g_loadingSave && !game::InLoadingScreen() && g_coop.GetRole() == coop::Role::Host &&
@@ -2545,6 +3527,10 @@ namespace
             if (game::InLoadingScreen() || (g_hasTravel && !g_travelNoticed) || game::LeavingThroughDoor())
                 game::HoldFaceRemakes(GetTickCount() + 5000);
         }
+#ifdef NVCOOP_LAB
+        if (g_botMove && game::Player() && !game::InLoadingScreen())   // tests: the game skips our
+            game::SetMovementFlags(game::Player(), g_botMove);         // controls while its window isn't active
+#endif
         if (g_loadWatch)
             WatchLoading();
         g_coop.Update();
@@ -2570,6 +3556,10 @@ namespace
         CheckModsAtMenu(GetTickCount());
         AskAboutJoins();
         MainMenuClicks();
+#ifdef NVCOOP_LAB
+        if (g_config.testWindow)
+            game::RunInBackground(true);   // test copies keep running behind other windows
+#endif
         static bool s_inCoop = false, s_wasRunning = false;
         if ((g_coop.GetRole() != coop::Role::None) != s_inCoop)
         {
@@ -2601,6 +3591,9 @@ namespace
         UpdateFreeze(now);
         g_mirror.Update(now);
         g_inspector.Update(now);
+#ifdef NVCOOP_LAB
+        RecordFrame(now);
+#endif
         if ((g_startSoon || g_waitingForIntro) && coop::IsDue(now, g_nextIntroCheck))
         {
             g_startSoon = false;
@@ -2760,6 +3753,8 @@ namespace
             me.flags |= coop::Pose::kPipBoy;
         if (game::IsThirdPerson())
             me.flags |= coop::Pose::kThirdPerson;
+        me.flags |= g_labFakeFlags;   // tests: "fakeflags" stance bits friends see
+        me.flags &= static_cast<uint8_t>(~g_labClearFlags);   // tests: "clearflags"
         me.moves = game::MovementFlags(game::Player());
         if (game::IsJumping(game::Player()))
             me.moves |= coop::moves::kJump;
@@ -3103,6 +4098,9 @@ namespace
         {
         case NVSEMessagingInterface::kMessage_DeferredInit:
             g_deferredInitDone = true;
+#ifdef NVCOOP_LAB
+            dev::ApplyTestSavePath();   // test copies' own save folder (TestDocuments)
+#endif
             break;
         case NVSEMessagingInterface::kMessage_PostLoad:
 
@@ -3206,6 +4204,10 @@ namespace
             game::ForgetInventoryGate();
             g_standIns.Forget();
             g_npcs.Forget();
+#ifdef NVCOOP_LAB
+            g_labClearFlags = 0;   // test overrides never outlive a load
+            g_labFakeFlags = 0;
+#endif
             g_doors.Forget();
             g_questItems.Forget();
             g_mines.Forget();
@@ -3297,6 +4299,13 @@ bool NVSEPlugin_Load(NVSEInterface* nvse)
     g_handle = nvse->GetPluginHandle();
     InstallCrashReporter();
     g_config = Config::Load(PluginFolder() + "NVCoop.ini");
+#ifdef NVCOOP_LAB
+    // test copies' own save folder (TestDocuments; applied at DeferredInit); empty = off
+    dev::InstallTestDocuments(g_config.testDocuments);
+    dev::ApplyTestAppData(g_config.testAppData);   // before the game reads plugins.txt
+    dev::SetTestMute(g_config.testMute);
+    dev::SetFocusInput(g_config.focusInput);
+#endif
     g_config.LoadPlayer(PlayerSettingsPath());
     if (g_config.fakeLag.On())
         g_coop.GetSession().SetFakeLag(g_config.fakeLag);
@@ -3307,6 +4316,10 @@ bool NVSEPlugin_Load(NVSEInterface* nvse)
             g_config.askMode ? 1 : 0, g_config.askHardcore ? 1 : 0);
     if (g_config.allowSecondCopy)
         AllowSecondCopy(g_config.secondCopyWaits);
+#ifdef NVCOOP_LAB
+    if (g_config.testWindow)
+        dev::InstallTestWindow(g_config.testWindowPlace);
+#endif
     if (g_config.borderless)
         display::Install();
     if (g_config.blockDiscordOverlay)
@@ -3322,9 +4335,17 @@ bool NVSEPlugin_Load(NVSEInterface* nvse)
     }
 
     dev::RegisterCommands(nvse, &g_inspector, &g_mirror);
-    if (g_config.labChannel && g_lab.Start(L"\\\\.\\pipe\\NVCoopLab"))
-        LOG_INFO("Lab channel open (\\\\.\\pipe\\NVCoopLab): tools on this PC, for this Windows user only, can run "
-            "console lines in the game");
+    if (g_config.labChannel)
+    {
+#ifdef NVCOOP_LAB
+        std::string pipe = "\\\\.\\pipe\\" + g_config.labPipe;
+#else
+        std::string pipe = "\\\\.\\pipe\\NVCoopLab";
+#endif
+        if (g_lab.Start(std::wstring(pipe.begin(), pipe.end())))
+            LOG_INFO("Lab channel open (%s): tools on this PC, for this Windows user only, can run console lines "
+                "in the game", pipe.c_str());
+    }
     LOG_INFO("Hello from NVCoop! Plugin loaded");
     return true;
 }

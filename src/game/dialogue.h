@@ -47,6 +47,10 @@ namespace game
         }
 
         static void LabRun(uint32_t info, bool onEnd, uint32_t speaker);
+#ifdef NVCOOP_LAB
+        // tests: our player says a line the way a picked one runs; speaker as the host knows it
+        static std::string LabSay(uint32_t info, bool onEnd, uint32_t hostSpeaker);
+#endif
         bool RefuseBusyTalk(TESObjectREFR* target);
         void HookBusyTalk();
         static void LabOwnActivate();

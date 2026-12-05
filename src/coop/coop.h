@@ -683,6 +683,9 @@ namespace coop
         std::string NameOf(uint8_t playerId) const;
         void SetBleedOutMs(uint32_t ms) { m_bleedOutMs = ms; }
         void SetTravelCooldownMs(uint32_t ms) { m_travelCooldownMs = ms; }
+#ifdef NVCOOP_LAB
+        void SetGroupTravel(bool on) { m_groupTravel = on; }   // tests: off places players apart on purpose
+#endif
         const std::map<uint8_t, RemotePlayer>& Remotes() const { return m_remotes; }
         const std::map<net::PeerId, Player>& Players() const { return m_players; }
         net::Session& GetSession() { return m_enet; }
@@ -753,6 +756,9 @@ namespace coop
         uint16_t m_healSeq = 0;
         uint32_t m_bleedOutMs = kBleedOutMs;
         uint32_t m_travelCooldownMs = kTravelCooldownMs;
+#ifdef NVCOOP_LAB
+        bool m_groupTravel = true;
+#endif
         net::PlayerLooks m_myLooks;
         bool m_hasMyLooks = false;
         uint32_t m_looksChanges = 0;

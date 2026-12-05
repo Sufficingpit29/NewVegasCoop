@@ -51,6 +51,12 @@ add_library(nvcoop_core STATIC
 )
 target_include_directories(nvcoop_core PUBLIC src)
 target_compile_definitions(nvcoop_core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+# Test hooks (two game copies on one PC, extra console commands for test scripts). Off in normal builds. PUBLIC: the
+# settings struct must have the same layout in every target.
+option(NVCOOP_LAB "Build the test hooks" OFF)
+if(NVCOOP_LAB)
+    target_compile_definitions(nvcoop_core PUBLIC NVCOOP_LAB)
+endif()
 target_compile_options(nvcoop_core PUBLIC /W3 /utf-8)
 target_link_libraries(nvcoop_core PUBLIC enet)
 
@@ -116,6 +122,16 @@ add_library(NVCoop SHARED
 )
 target_include_directories(NVCoop PRIVATE ${XNVSE} ${XNVSE}/nvse ${XNVSE}/nvse/nvse)
 target_compile_definitions(NVCoop PRIVATE RUNTIME RUNTIME_VERSION=0x040020D0 _WINDOWS _USRDLL)
+if(NVCOOP_LAB)
+    target_sources(NVCoop PRIVATE
+        src/dev/test_window.cpp
+        src/dev/test_documents.cpp
+        src/dev/test_mute.cpp
+        src/dev/focus_input.cpp
+        src/dev/look_watch.cpp
+        src/dev/rot_watch.cpp)
+    target_link_libraries(NVCoop PRIVATE ole32 dxguid)   # test_mute (COM), focus_input (DirectInput)
+endif()
 target_compile_options(NVCoop PRIVATE /FInvse/prefix.h /MP)
 target_link_libraries(NVCoop PRIVATE nvcoop_core dbghelp psapi)
 # A map file (build/<config>/NVCoop.map) turns addresses in crash dumps into our function names.

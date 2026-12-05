@@ -58,7 +58,11 @@ namespace game
         float m_pipElapsed = -1.0f;
         uint32_t m_aimOffSince = 0, m_restartAimAt = 0;
     public:
+#ifdef NVCOOP_LAB
+        static inline uint32_t m_restartDelay = 80;   // tests can change it
+#else
         static constexpr uint32_t m_restartDelay = 80;
+#endif
     private:
         uint32_t m_blockPausedUntil = 0, m_nextIdleCheck = 0, m_idlesStopped = 0;
         void DropBlockForAttack(TESObjectREFR* actor);

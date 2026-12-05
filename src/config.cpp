@@ -298,9 +298,23 @@ Config Config::Load(const std::string& iniPath)
     c.chatSpeechVolume = Number(Read(iniPath, "ChatSpeechVolume", "80"), 0, 100, 80);
     c.chatKey = Number(Read(iniPath, "ChatKey", "21"), 1, 255, 21);
     c.labChannel = Read(iniPath, "LabChannel", "0") == "1";
+#ifdef NVCOOP_LAB
+    c.labPipe = Read(iniPath, "LabPipe", "NVCoopLab");
+    c.testWindow = Read(iniPath, "TestWindow", "0") == "1";
+    c.testDocuments = Read(iniPath, "TestDocuments", "");
+    c.testAppData = Read(iniPath, "TestAppData", "");
+    c.testMute = Read(iniPath, "TestMute", "0") == "1";
+    c.focusInput = Read(iniPath, "FocusInput", "0") == "1";
+#endif
     c.faceTone = Read(iniPath, "FaceTone", "1") != "0";
     c.sharedKarma = Read(iniPath, "SharedKarma", "0") == "1";
     c.showFriendsMarkers = Read(iniPath, "ShowFriendsMarkers", "1") == "1";
+#ifdef NVCOOP_LAB
+    {
+        std::string place = Read(iniPath, "TestWindowPlace", "corner");
+        c.testWindowPlace = _stricmp(place.c_str(), "left") == 0 ? 1 : _stricmp(place.c_str(), "right") == 0 ? 2 : 0;
+    }
+#endif
     {
         std::string level = Read(iniPath, "LogLevel", "debug");
         Log::SetLevel(level == "info" ? LogLevel::Info : level == "warn" ? LogLevel::Warn : LogLevel::Debug);

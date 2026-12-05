@@ -739,6 +739,13 @@ namespace game
         g_headPoints.clear();
     }
 
+#ifdef NVCOOP_LAB
+    int g_headAxis = -1;
+    float g_headYawTest = 0;
+    uint32_t g_labFakeGrab = 0;
+    float g_crouchBaseWeight = 0.0f;
+#endif
+
     namespace
     {
         bool Writable(const void* p, size_t size)
@@ -1015,6 +1022,47 @@ namespace game
         was = true;
     }
 
+#ifdef NVCOOP_LAB
+    std::string HeadLookText(TESObjectREFR* ref);
+
+    // tests: write the look target the way PuppetLook does and read it back at once
+    std::string HeadSetTest(TESObjectREFR* ref, float pitch)
+    {
+        std::string before = HeadLookText(ref);
+        HeadLookAt(ref, pitch, ref->rotZ, true);
+        auto cut = [](const std::string& s) { size_t p = s.find("target"); return s.substr(p == std::string::npos ? 0 : p, 75); };
+        return "before: " + cut(before) + " || right after: " + cut(HeadLookText(ref));
+    }
+#endif
+
+#ifdef NVCOOP_LAB
+    std::string HeadLookText(TESObjectREFR* ref)   // tests: the look IK's flags
+    {
+        uint8_t* ctrl = IsActor(ref) ? *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(ref) + 0xAC) : nullptr;
+        if (!ctrl || !Writable(ctrl, 0x290))
+            return "no ragdoll controller";
+        char buf[320];
+        const float* t = reinterpret_cast<const float*>(ctrl + 0xD0);
+        float ours[3] = {0, 0, 0};
+        {
+            std::lock_guard<std::mutex> lock(g_headMx);
+            if (auto it = g_headPoints.find(ctrl); it != g_headPoints.end())
+                std::memcpy(ours, it->second.p, sizeof ours);
+        }
+        snprintf(buf, sizeof buf, "ctrl43 %u enable(B1) %u easeout(B2) %u active(B3) %u target %.2f %.2f %.2f ours %.2f %.2f %.2f"
+            " | 40 %u 41 %u 42 %u 21e %u 222 %u 256 %u 28e %u", ctrl[0x43], ctrl[0xB1], ctrl[0xB2], ctrl[0xB3], t[0], t[1], t[2],
+            ours[0] / 7, ours[1] / 7, ours[2] / 7, ctrl[0x40], ctrl[0x41], ctrl[0x42], ctrl[0x21E], ctrl[0x222], ctrl[0x256],
+            ctrl[0x28E]);
+        const float* m = reinterpret_cast<const float*>(ctrl + 0x10);   // hkQsTransform: translation, rotation (quat), scale
+        char more[200];
+        snprintf(more, sizeof more, " | motion pos %.1f %.1f %.1f rot %.3f %.3f %.3f %.3f behind(1A4) %u 190 %u bone %d | kept ours: "
+            "ease-out %u behind %u pulled %u (solver calls %u, ours %u) | idles refused %u", m[0], m[1], m[2], m[4], m[5], m[6], m[7], ctrl[0x1A4], ctrl[0x190],
+            *reinterpret_cast<const short*>(ctrl + 0x144), g_adjustEaseOut.load(), g_adjustBehind.load(), g_adjustPulled.load(), g_adjustCalls.load(),
+            g_adjustDriven.load(), g_idlesRefused.load());
+        return std::string(buf) + more;
+    }
+#endif
+
     void PuppetLook(TESObjectREFR* ref, float pitch, float heading, bool weaponOut)
     {
         if (!IsActor(ref) || !std::isfinite(pitch) || !std::isfinite(heading))
@@ -1064,6 +1112,8 @@ namespace game
             if (fixed)
                 LOG_DEBUG("%08X: %d aim up/down animations given their level aim's priorities", ref->refID, fixed);
         }
+        if (!weaponOut && g_headAxis >= 0)
+            RotateLocal(FindBone(ref, "Bip01 Head"), g_headAxis, (std::max)(-1.0f, (std::min)(1.0f, pitch)));
         HeadLookAt(ref, pitch, heading, g_headLook && !IsDead(ref) && KnockedState(ref) == 0);
     }
 
@@ -1163,6 +1213,41 @@ namespace game
         return any;
     }
 
+#ifdef NVCOOP_LAB
+    // tests: read every playing sequence's float at `offset` whose file name has `part`; set it if `set`
+    std::string SequenceFloats(TESObjectREFR* ref, const char* part, uint32_t offset, const float* set)
+    {
+        AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim || !part || offset > 0x100)
+            return "no animation data";
+        uint8_t* a = reinterpret_cast<uint8_t*>(anim);
+        std::string out;
+        for (int i = 0; i < process::kAnimLayers; ++i)
+        {
+            uint8_t* seq = *reinterpret_cast<uint8_t**>(a + kAnimSequences + 4 * i);
+            if (!seq)
+                continue;
+            std::string lower(SequenceName(seq));
+            for (char& c : lower)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.find(part) == std::string::npos || !Writable(seq + offset, 4))
+                continue;
+            float* f = reinterpret_cast<float*>(seq + offset);
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "layer %d: %.3f", i, *f);
+            out += buf;
+            if (set)
+            {
+                *f = *set;
+                std::snprintf(buf, sizeof(buf), " -> %.3f", *f);
+                out += buf;
+            }
+            out += "; ";
+        }
+        return out.empty() ? "not playing" : out;
+    }
+#endif
+
     int RaiseSequencePriority(TESObjectREFR* ref, const char* part, uint8_t priority)
     {
         AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
@@ -1213,6 +1298,120 @@ namespace game
         }
         return false;
     }
+
+    // tests: per aim layer (0, 4..6) sequence: each animated bone and its priority
+    // (NiControllerSequence: array size +0x0C, interp items +0x14 (0x10 each, priority at +0x0D), ID tags +0x18 (0x14 each,
+    // bone name first))
+#ifdef NVCOOP_LAB
+    void LogAimPriorities(TESObjectREFR* ref)
+    {
+        AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim)
+            return;
+        const uint8_t* a = reinterpret_cast<const uint8_t*>(anim);
+        for (int layer : {0, 4, 5, 6})
+        {
+            const uint8_t* seq = *reinterpret_cast<const uint8_t* const*>(a + kAnimSequences + 4 * layer);
+            if (!seq)
+                continue;
+            uint32_t n = *reinterpret_cast<const uint32_t*>(seq + 0x0C);
+            const uint8_t* items = *reinterpret_cast<const uint8_t* const*>(seq + 0x14);
+            const uint8_t* tags = *reinterpret_cast<const uint8_t* const*>(seq + 0x18);
+            std::string line;
+            for (uint32_t i = 0; items && tags && i < n && i < 80; ++i)
+            {
+                const char* bone = *reinterpret_cast<const char* const*>(tags + i * 0x14);
+                if (!bone || (std::strstr(bone, "Spine") == nullptr && std::strstr(bone, "Clavicle") == nullptr &&
+                    std::strstr(bone, "Head") == nullptr && std::strstr(bone, "Pelvis") == nullptr))
+                    continue;
+                char one[64];
+                std::snprintf(one, sizeof(one), " %s=%u", bone, items[i * 0x10 + 0x0D]);
+                line += one;
+            }
+            LOG_INFO("AimPrio layer %d %s (%u bones):%s", layer, SequenceName(seq), n, line.c_str());
+        }
+        // every active sequence on the character's controller (not only the 8 layers)
+        const uint8_t* manager = *reinterpret_cast<const uint8_t* const*>(a + process::kAnimController);
+        if (!manager)
+            return;
+        auto* const* sequences = *reinterpret_cast<const uint8_t* const* const*>(manager + process::kControllerSequences);
+        uint16_t count = *reinterpret_cast<const uint16_t*>(manager + process::kControllerSequenceSlots);
+        std::string active;
+        for (uint16_t i = 0; sequences && i < count && i < 512; ++i)
+        {
+            const uint8_t* s = sequences[i];
+            if (!s)
+                continue;
+            uint32_t st = *reinterpret_cast<const uint32_t*>(s + process::kSequenceState);
+            if (!st)
+                continue;
+            char one[160];
+            const char* nm = SequenceName(s);
+            const char* slash = std::strrchr(nm, 92);
+            std::snprintf(one, sizeof(one), " %s(st %u w %.2f)", slash ? slash + 1 : nm, st,
+                *reinterpret_cast<const float*>(s + 0x1C));
+            active += one;
+        }
+        LOG_INFO("AimActive:%s", active.c_str());
+    }
+#endif
+
+    // tests: raw floats of the three aim layers' sequences (layers 4..6), to find the up/down blend weight
+#ifdef NVCOOP_LAB
+    void LogAimSequences(TESObjectREFR* ref)
+    {
+        AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim)
+            return;
+        const uint8_t* a = reinterpret_cast<const uint8_t*>(anim);
+        for (int layer = 4; layer <= 6; ++layer)
+        {
+            const uint8_t* seq = *reinterpret_cast<const uint8_t* const*>(a + kAnimSequences + 4 * layer);
+            if (!seq)
+                continue;
+            std::string line;
+            char one[24];
+            for (int off = 0x10; off < 0xA0; off += 4)
+            {
+                float f = *reinterpret_cast<const float*>(seq + off);
+                std::snprintf(one, sizeof(one), " %02X=%.3g", off, (std::fabs(f) < 1e6f && std::fabs(f) > 1e-6f) || f == 0 ? f : -999.0f);
+                line += one;
+            }
+            LOG_INFO("AimSeq %d %s:%s", layer, SequenceName(seq), line.c_str());
+        }
+    }
+
+    // tests: every animation layer of a character: group id + name, and the sequence it plays
+    void LogAnimData(const char* label, uint32_t refId, const void* anim)
+    {
+        if (!anim)
+        {
+            LOG_INFO("Anims of %08X (%s): none", refId, label);
+            return;
+        }
+        const uint8_t* a = reinterpret_cast<const uint8_t*>(anim);
+        std::string out;
+        for (int i = 0; i < process::kAnimLayers; ++i)
+        {
+            uint16_t g = *reinterpret_cast<const uint16_t*>(a + process::kAnimGroupIds + 2 * i);
+            uint32_t index = g & 0xFF;
+            const char* name = index < addr::kAnimGroupCount ?
+                *reinterpret_cast<const char* const*>(addr::kAnimGroupInfos + index * addr::kAnimGroupInfoSize) : nullptr;
+            void* seq = *reinterpret_cast<void* const*>(a + kAnimSequences + 4 * i);
+            char one[240];
+            int cycle = -1, st = -1;
+            if (seq)
+            {
+                cycle = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(seq) + process::kSequenceCycle);
+                st = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(seq) + process::kSequenceState);
+            }
+            std::snprintf(one, sizeof(one), " | %d: %04X %s %s (cycle %d, state %d)", i, g, name ? name : "?",
+                SequenceName(seq), cycle, st);
+            out += one;
+        }
+        LOG_INFO("Anims of %08X (%s):%s", refId, label, out.c_str());
+    }
+#endif
 
     uint8_t CrippledLimbs(TESObjectREFR* ref)
     {
@@ -1296,6 +1495,22 @@ namespace game
         if (Player())
             reinterpret_cast<bool(__thiscall*)(TESObjectREFR*, bool)>(0x00950110)(Player(), first);
     }
+
+#ifdef NVCOOP_LAB
+    void LogAnims(TESObjectREFR* ref)
+    {
+        if (!IsActor(ref))
+            return;
+        LogAnimData("GetAnimData", ref->refID, ref->GetAnimData());
+        if (ref == Player())
+        {
+            BaseProcess* process = static_cast<Actor*>(ref)->baseProcess;
+            if (process && process->processLevel == 0)
+                LogAnimData("process +1C0", ref->refID, *reinterpret_cast<void* const*>(reinterpret_cast<uint8_t*>(process) + 0x1C0));
+            LogAnimData("player +690", ref->refID, *reinterpret_cast<void* const*>(reinterpret_cast<uint8_t*>(ref) + 0x690));
+        }
+    }
+#endif
 
     namespace
     {
@@ -2170,6 +2385,19 @@ namespace game
 
     std::vector<PushSeen> TakePushes() { return std::move(g_pushes); }
 
+#ifdef NVCOOP_LAB
+    bool PushAs(TESObjectREFR* actor, float x, float y, float z, float force)
+    {
+        void* process = actor && IsActor(actor) && !IsDead(actor) ? static_cast<Actor*>(actor)->baseProcess : nullptr;
+        if (!process)
+            return false;
+        WatchPushes(actor);
+        auto** table = *reinterpret_cast<void***>(process);
+        reinterpret_cast<PushFn>(table[kPushSlot])(process, actor, PushFrom{x, y, z}, force);
+        return true;
+    }
+#endif
+
     bool PushLike(TESObjectREFR* actor, float x, float y, float z, float force)
     {
         void* process = actor && IsActor(actor) && !IsDead(actor) ? static_cast<Actor*>(actor)->baseProcess : nullptr;
@@ -2642,6 +2870,103 @@ namespace game
         });
     }
 
+    // tests: objects in our cell whose scripts have variables
+#ifdef NVCOOP_LAB
+    std::string ScanRefVars()
+    {
+        TESObjectREFR* p = Player();
+        const TESObjectCELL* cell = p ? p->parentCell : nullptr;
+        if (!cell)
+            return "no cell";
+        std::string out;
+        int found = 0, scripted = 0;
+        for (auto* node = &cell->objectList.m_listHead; node && found < 12; node = node->next)
+        {
+            TESObjectREFR* ref = node->data;
+            if (!ref)
+                continue;
+            int n = 0;
+            ForRefVars(ref, [&](uint32_t, uint64_t&) { ++n; });
+            using GetByTypeFn = const void*(__thiscall*)(const void* list, uint8_t type);
+            if (reinterpret_cast<GetByTypeFn>(addr::kExtraListGetByType)(&ref->extraDataList, 0x0D))
+                ++scripted;
+            if (n)
+            {
+                char buf[40];
+                snprintf(buf, sizeof buf, "%08X(%d) ", ref->refID, n);
+                out += buf;
+                ++found;
+            }
+        }
+        return "scripted " + std::to_string(scripted) + "; with variables: " + (out.empty() ? "none" : out);
+    }
+#endif
+
+#ifdef NVCOOP_LAB
+    std::string RefVarsText(TESObjectREFR* ref)   // tests
+    {
+        std::string out;
+        char buf[48];
+        ForRefVars(ref, [&](uint32_t var, uint64_t& bits)
+        {
+            double v;
+            std::memcpy(&v, &bits, 8);
+            std::snprintf(buf, sizeof buf, "%u=%g ", var, v);
+            out += buf;
+        });
+        if (out.empty())   // tests: where it looked
+        {
+            using GetByTypeFn = const void*(__thiscall*)(const void* list, uint8_t type);
+            const uint8_t* extra = ref ? static_cast<const uint8_t*>(reinterpret_cast<GetByTypeFn>(addr::kExtraListGetByType)(
+                &ref->extraDataList, 0x0D)) : nullptr;
+            const uint8_t* script = extra ? At<const uint8_t*>(extra, 0x0C) : nullptr;
+            const uint8_t* locals = extra ? At<const uint8_t*>(extra, 0x10) : nullptr;
+            snprintf(buf, sizeof buf, "no variables (extra %p script %p locals %p", static_cast<const void*>(extra),
+                static_cast<const void*>(script), static_cast<const void*>(locals));
+            out = buf;
+            if (locals)
+            {
+                snprintf(buf, sizeof buf, " +4 %08X +8 %p +C %p", At<uint32_t>(locals, 4), At<const void*>(locals, 8),
+                    At<const void*>(locals, 0x0C));
+                out += buf;
+                const void* const* node = At<const void* const*>(locals, 0x0C);
+                for (int k = 0; node && k < 3; ++k)
+                {
+                    const uint8_t* var = static_cast<const uint8_t*>(node[0]);
+                    snprintf(buf, sizeof buf, " [node %p item %p next %p", static_cast<const void*>(node),
+                        static_cast<const void*>(var), node[1]);
+                    out += buf;
+                    if (var)
+                    {
+                        snprintf(buf, sizeof buf, " id %u str %u", At<uint32_t>(var, 0), var[0x10]);
+                        out += buf;
+                    }
+                    out += "]";
+                    node = static_cast<const void* const*>(node[1]);
+                }
+            }
+            out += ")";
+        }
+        return out;
+    }
+#endif
+
+#ifdef NVCOOP_LAB
+    bool SetRefVar(TESObjectREFR* ref, uint32_t var, double value)   // tests
+    {
+        bool set = false;
+        ForRefVars(ref, [&](uint32_t v, uint64_t& bits)
+        {
+            if (v == var)
+            {
+                std::memcpy(&bits, &value, 8);
+                set = true;
+            }
+        });
+        return set;
+    }
+#endif
+
     // every global (DataHandler +0xE8): id, editor id, constant, value
     void ForEachGlobal(const std::function<void(uint32_t, const char*, bool, float)>& fn)
     {
@@ -2657,6 +2982,70 @@ namespace game
                 *reinterpret_cast<const float*>(static_cast<const char*>(g) + 0x24));
         });
     }
+
+#ifdef NVCOOP_LAB
+    // dev: DataHandler +0xE8 is the list of every TESGlobal (TESForm, name String +0x18, type +0x20,
+    // value +0x24; form flag 0x40 = constant). One line each, to diff two games / two moments
+    size_t DumpGlobals(const char* path)
+    {
+        const void* data = *reinterpret_cast<const void* const*>(addr::kDataHandler);
+        FILE* f = data && path ? std::fopen(path, "w") : nullptr;
+        if (!f)
+            return 0;
+        size_t n = 0;
+        ForEachIn(static_cast<const char*>(data) + 0xE8, [&](void* g) {
+            auto* form = static_cast<TESForm*>(g);
+            if (form->typeID != kFormType_TESGlobal)
+                return;
+            const char* name = *reinterpret_cast<const char* const*>(static_cast<const char*>(g) + 0x18);
+            char type = *(static_cast<const char*>(g) + 0x20);
+            float value = *reinterpret_cast<const float*>(static_cast<const char*>(g) + 0x24);
+            std::fprintf(f, "%08X %c %d %.6g %s\n", form->refID, type ? type : '?', (form->flags & 0x40) ? 1 : 0, value,
+                name ? name : "");
+            ++n;
+        });
+        std::fclose(f);
+        return n;
+    }
+#endif
+
+#ifdef NVCOOP_LAB
+    // tests: a quest's script variables as text, and setting one (numbers)
+    std::string QuestVarsText(uint32_t id)
+    {
+        TESForm* quest = QuestById(id);
+        if (!quest)
+            return "no such quest";
+        std::string out;
+        char buf[48];
+        ForQuestVars(quest, [&](uint32_t var, uint64_t& bits)
+        {
+            double v;
+            std::memcpy(&v, &bits, 8);
+            std::snprintf(buf, sizeof buf, "%u=%g ", var, v);
+            out += buf;
+        });
+        return out.empty() ? "no variables" : out;
+    }
+#endif
+
+#ifdef NVCOOP_LAB
+    bool SetQuestVar(uint32_t id, uint32_t var, double value)
+    {
+        TESForm* quest = QuestById(id);
+        bool set = false;
+        if (quest)
+            ForQuestVars(quest, [&](uint32_t v, uint64_t& bits)
+            {
+                if (v == var)
+                {
+                    std::memcpy(&bits, &value, 8);
+                    set = true;
+                }
+            });
+        return set;
+    }
+#endif
 
     void SetQuestFlags(uint32_t id, uint8_t flags)
     {
@@ -3747,6 +4136,50 @@ namespace game
         return true;
     }
 
+#ifdef NVCOOP_LAB
+    std::string CellActorsText(bool withSeats)
+    {
+        TESObjectREFR* me = Player();
+        const TESObjectCELL* cell = me ? me->parentCell : nullptr;
+        if (!cell)
+            return "no cell";
+        std::string out, furniture;
+        int seats = 0;
+        auto bed = [](TESObjectREFR* ref) { return reinterpret_cast<bool(__thiscall*)(TESForm*)>(0x00509420)(ref->baseForm); };
+        for (auto* node = &cell->objectList.m_listHead; node; node = node->next)
+        {
+            TESObjectREFR* ref = node->data;
+            if (!ref || !ref->baseForm)
+                continue;
+            if (ref->baseForm->typeID == kFormType_TESFurniture)
+            {
+                ++seats;
+                if (withSeats)
+                {
+                    char one[96];
+                    snprintf(one, sizeof(one), "%08X base %08X spots", ref->refID, ref->baseForm->refID);
+                    furniture += one;
+                    FurnitureMark mark{};
+                    for (int i = 0; i < 30 && reinterpret_cast<bool(__thiscall*)(TESObjectREFR*, int, FurnitureMark*)>(
+                        0x00568500)(ref, i, &mark); ++i)
+                    {
+                        snprintf(one, sizeof(one), " %u", mark.type);
+                        furniture += one;
+                    }
+                    furniture += bed(ref) ? " bed; " : "; ";
+                }
+            }
+            else if (IsActor(ref) && ref != me && !IsDead(ref))
+            {
+                char one[96];
+                snprintf(one, sizeof(one), "%08X %s seat %u; ", ref->refID, Name(ref), ReadSeat(ref).phase);
+                out += one;
+            }
+        }
+        return std::to_string(seats) + " seats and beds; " + out + (withSeats ? "| " + furniture : "");
+    }
+#endif
+
     void StepSit(TESObjectREFR* actor)
     {
         // a copy's own routine may not run SitOrSleep
@@ -3796,6 +4229,17 @@ namespace game
         reinterpret_cast<void(__thiscall*)(TESObjectREFR*)>(vtable[0x106])(actor);
         g_standingCopy = 0;
     }
+
+#ifdef NVCOOP_LAB
+    bool ClearSeatSpot(TESObjectREFR* actor)
+    {
+        auto* process = actor && IsActor(actor) ? static_cast<Actor*>(actor)->baseProcess : nullptr;
+        if (!process || process->processLevel > 1)
+            return false;
+        reinterpret_cast<void(__thiscall*)(void*)>(0x0092C680)(process);   // MiddleHighProcess::ClearFurnitureMarker
+        return true;
+    }
+#endif
 
     bool IsPersistentRef(const TESObjectREFR* ref)
     {
@@ -4818,6 +5262,10 @@ namespace game
         return it != g_lastCut.end() && GetTickCount() - it->second < ms;
     }
 
+#ifdef NVCOOP_LAB
+    bool g_labCutAgain = false;   // tests: dupcut: cut even a limb that's gone (makes a doubled piece)
+#endif
+
     // cut one limb (body part index 0..14) off a dead character, as the game does when it's shot off:
     // TESObjectREFR_SetDismembered (0x00572FC0) remembers it, Actor_DismemberLimb (0x008B52A0) takes it off. The part's
     // type comes from the body part data (actor base vtable +0x180; parts at +0x34; type byte +0x63).
@@ -4825,7 +5273,7 @@ namespace game
     {
         if (!IsActor(actor) || limb < 0 || limb >= 15 || !actor->baseForm || !actor->GetNiNode() || InLoadingScreen())
             return false;
-        if ((GoneLimbsMask(actor) & (1u << limb)))
+        if ((GoneLimbsMask(actor) & (1u << limb)) && !g_labCutAgain)
             return true;
         if (!static_cast<Actor*>(actor)->baseProcess)
             return false;
@@ -5163,6 +5611,32 @@ namespace game
                 found);
         return found;
     }
+
+#ifdef NVCOOP_LAB
+    std::string FindIdlesText(const char* part)
+    {
+        std::string want = part ? part : "", out;
+        for (char& c : want)
+            c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        auto* forms = *reinterpret_cast<NiTPointerMap<TESForm>**>(addr::kFormMap);
+        for (NiTPointerMap<TESForm>::Iterator it(forms); !it.Done(); it.Next())
+        {
+            TESForm* f = it.Get();
+            const char* path = f && f->typeID == kFormType_TESIdleForm ? static_cast<TESIdleForm*>(f)->anim.nifPath.m_data :
+                nullptr;
+            std::string s = path ? path : "";
+            for (char& c : s)
+                c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            if (!want.empty() && s.find(want) != std::string::npos && out.size() < 900)
+            {
+                char one[160];
+                snprintf(one, sizeof(one), "%08X %s; ", f->refID, path);
+                out += one;
+            }
+        }
+        return out;
+    }
+#endif
 
     bool PlayIdle(TESObjectREFR* ref, uint32_t idleId)
     {
@@ -6741,6 +7215,19 @@ namespace game
         }
     }
 
+#ifdef NVCOOP_LAB
+    TESObjectREFR* PlaceAndUse(uint32_t base, bool kill)
+    {
+        NVSEArrayVarInterface::Element result;
+        TESForm* form = LookupForm(base);
+        if (!g_placeUse || !form || !Player() ||
+            !g_scripts->CallFunction(g_placeUse, Player(), nullptr, &result, 2, form, kill ? 1 : 0))
+            return nullptr;
+        TESForm* made = result.GetTESForm();
+        return made && made->GetIsReference() ? static_cast<TESObjectREFR*>(made) : nullptr;
+    }
+#endif
+
     TESObjectREFR* SitInNearestChair(TESObjectREFR* actor)
     {
         NVSEArrayVarInterface::Element result;
@@ -6810,6 +7297,21 @@ namespace game
             through ? "passes through" : "collides with", to >> 16, now >> 16);
         return true;
     }
+
+#ifdef NVCOOP_LAB
+    // tests: a character controller's collision filter: layer, system group, and the rest of the word
+    std::string ControllerFilterText(TESObjectREFR* actor)
+    {
+        void* ctrl = nullptr;
+        uint32_t* filter = ControllerFilter(actor, &ctrl);
+        if (!filter)
+            return "no controller";
+        char out[96];
+        std::snprintf(out, sizeof(out), "layer %u group %u bits %04X", *filter & 0x7F, *filter >> 16,
+            (*filter >> 7) & 0x1FF);
+        return out;
+    }
+#endif
 
     void SetCollision(TESObjectREFR* actor, bool on)
     {

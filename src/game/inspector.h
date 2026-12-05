@@ -30,4 +30,8 @@ namespace game
         bool m_lost = false;
     };
     uint32_t PlayingIdle(TESObjectREFR* ref);   // the special animation it plays now (0: none)
+#ifdef NVCOOP_LAB
+    // each animation layer: its clip, how far in (seconds), weight and state (the frame recorder)
+    std::string AnimLayersText(TESObjectREFR* ref);
+#endif
 }

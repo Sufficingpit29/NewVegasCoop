@@ -123,7 +123,7 @@ namespace game
 
     void BodySync::SendDragged(coop::Coop& coop, const Npcs& npcs, uint32_t now)
     {
-        uint32_t grabbed = GrabbedItem();
+        uint32_t grabbed = g_labFakeGrab ? g_labFakeGrab : GrabbedItem();
         uint32_t ref = grabbed ? npcs.HostRefOf(grabbed) : 0;
         if (ref && Ragdolls(npcs.OurRefOf(ref)))
         {

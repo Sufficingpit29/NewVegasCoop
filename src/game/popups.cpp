@@ -228,6 +228,18 @@ namespace game
         return choice;
     }
 
+#ifdef NVCOOP_LAB
+    // for tests: as if the player clicked button `button` of an open question
+    bool LabAnswer(int id, int button)
+    {
+        if (id < 0 || id >= kQuestions || !g_questions[id].open)
+            return false;
+        CloseMenu();   // the message box itself
+        g_questions[id].button = button;
+        return true;
+    }
+#endif
+
     void DropQuestion(int id)
     {
         if (id < 0 || id >= kQuestions || !g_questions[id].open)

@@ -48,6 +48,9 @@ namespace game
     void WatchPushes(TESObjectREFR* actor);   // its process's pushes are seen (TakePushes)
     std::vector<PushSeen> TakePushes();
     bool PushLike(TESObjectREFR* actor, float x, float y, float z, float force);
+#ifdef NVCOOP_LAB
+    bool PushAs(TESObjectREFR* actor, float x, float y, float z, float force);   // tests: a push as if ours (seen)
+#endif
     void PlaceAt(TESObjectREFR* ref, float x, float y, float z);
     bool IsBlocking(TESObjectREFR* ref);
     void SetBlocking(TESObjectREFR* ref, bool block);
@@ -57,6 +60,10 @@ namespace game
     bool MenuOpen(uint32_t menu);
     bool PlaysSequence(TESObjectREFR* ref, const char* part);
     bool SetSequenceSpeed(TESObjectREFR* ref, const char* part, float speed);
+#ifdef NVCOOP_LAB
+    std::string SequenceFloats(TESObjectREFR* ref, const char* part, uint32_t offset, const float* set);   // tests
+    std::string HeadSetTest(TESObjectREFR* ref, float pitch);   // tests
+#endif
     bool HoldSequenceElapsed(TESObjectREFR* ref, const char* part, float& elapsed);
     extern uint32_t g_pipFreezeMs;
     int RaiseSequencePriority(TESObjectREFR* ref, const char* part, uint8_t priority);
@@ -124,11 +131,20 @@ namespace game
     bool PlayObjectGroup(TESObjectREFR* ref, uint16_t group, bool init);
     bool PlayLayerGroup(TESObjectREFR* ref, uint16_t group);
     const char* PlayableGroupName(uint16_t group);
+#ifdef NVCOOP_LAB
+    void LogAnims(TESObjectREFR* ref);   // tests
+#endif
     bool IsThirdPerson();
     bool HasInventoryChanges(TESObjectREFR* ref);
     bool MakeAnimalsFriendly();
     void StockContainer(TESObjectREFR* ref);
     void SetFirstPerson(bool first);
+#ifdef NVCOOP_LAB
+    void LogAimSequences(TESObjectREFR* ref);   // tests
+#endif
+#ifdef NVCOOP_LAB
+    void LogAimPriorities(TESObjectREFR* ref);  // tests
+#endif
     const void* Model(TESObjectREFR* ref);
     void DestructiblesNear(std::vector<TESObjectREFR*>& out, float range);
     float ObjectFullHealth(const TESObjectREFR* ref);
@@ -171,8 +187,22 @@ namespace game
     void PuppetLook(TESObjectREFR* ref, float pitch, float heading, bool weaponOut);
     void ForgetPuppetLooks();
     extern bool g_headLook;
+#ifdef NVCOOP_LAB
+    std::string HeadLookText(TESObjectREFR* ref);   // tests
+#endif
     uint8_t CrippledLimbs(TESObjectREFR* ref);
     void SetCrippledLimbs(TESObjectREFR* ref, uint8_t bits);
+#ifdef NVCOOP_LAB
+    extern int g_headAxis;              // tests
+    extern float g_headYawTest;         // tests: look point turned this much (radians)
+    extern uint32_t g_labFakeGrab;      // tests: a body our player "holds"
+    extern float g_crouchBaseWeight;    // tests
+#else
+    inline constexpr int g_headAxis = -1;
+    inline constexpr float g_headYawTest = 0;
+    inline constexpr uint32_t g_labFakeGrab = 0;
+    inline constexpr float g_crouchBaseWeight = 0.0f;
+#endif
     void LogAimSlots(TESObjectREFR* ref);
     void SetWeaponOut(TESObjectREFR* ref, bool out);
     void SetDragging(bool on);
@@ -228,6 +258,9 @@ namespace game
     bool AskChoice(const std::string& text, const std::vector<std::string>& buttons, int id);
     int TakeChoice(int id);
     void DropQuestion(int id);
+#ifdef NVCOOP_LAB
+    bool LabAnswer(int id, int button);   // tests
+#endif
     bool QuestionOpen();
     bool MessageShows(const std::string& text);
     std::string MessageText();
@@ -289,13 +322,25 @@ namespace game
     void PlayAnimFile(TESObjectREFR* actor, const std::string& path);
     void StopAnimFile(TESObjectREFR* actor, const std::string& path);
     bool IsPlayingAnimFile(TESObjectREFR* actor, const std::string& path, bool loop = true);
+#ifdef NVCOOP_LAB
+    std::string PlayingAnimNames(TESObjectREFR* actor);   // tests
+#endif
     void SetCollision(TESObjectREFR* actor, bool on);
     bool SetPassThrough(TESObjectREFR* actor, bool through);
+#ifdef NVCOOP_LAB
+    std::string ControllerFilterText(TESObjectREFR* actor);   // tests
+#endif
     void SetActorAlpha(TESObjectREFR* actor, float alpha);
     uint8_t PlayerDisabledControls();
     TESObjectREFR* SitInNearestChair(TESObjectREFR* actor);
+#ifdef NVCOOP_LAB
+    TESObjectREFR* PlaceAndUse(uint32_t base, bool kill);   // tests: a new one of it by our player, used or killed
+#endif
     uint32_t PlayedIdle(TESObjectREFR* ref);
     uint32_t ThirdPersonIdle(uint32_t idleId);   // a first-person idle's third-person twin (0: none)
+#ifdef NVCOOP_LAB
+    std::string FindIdlesText(const char* part);   // tests: idles whose animation file has that in its name
+#endif
     bool PlayIdle(TESObjectREFR* ref, uint32_t idleId);
     void PlayNpcAttack(TESObjectREFR* ref, uint8_t shots);
     void ReleaseNpcThrow(TESObjectREFR* ref);
@@ -516,9 +561,25 @@ namespace game
     void ReadQuests(std::vector<QuestInfo>& out, bool all);
     bool ReadQuest(uint32_t id, QuestInfo& out);
     void SetQuestFlags(uint32_t id, uint8_t flags);
+#ifdef NVCOOP_LAB
+    std::string QuestVarsText(uint32_t id);                       // tests
+    size_t DumpGlobals(const char* path);                         // tests
+#endif
     void ForEachGlobal(const std::function<void(uint32_t, const char*, bool, float)>& fn);
     void ReadRefVars(TESObjectREFR* ref, std::vector<std::pair<uint32_t, uint64_t>>& out);
     void WriteRefVars(TESObjectREFR* ref, const std::vector<std::pair<uint32_t, uint64_t>>& vars);
+#ifdef NVCOOP_LAB
+    std::string RefVarsText(TESObjectREFR* ref);                  // tests
+#endif
+#ifdef NVCOOP_LAB
+    std::string ScanRefVars();                                    // tests
+#endif
+#ifdef NVCOOP_LAB
+    bool SetRefVar(TESObjectREFR* ref, uint32_t var, double value);   // tests
+#endif
+#ifdef NVCOOP_LAB
+    bool SetQuestVar(uint32_t id, uint32_t var, double value);    // tests
+#endif
     void SetQuestStageDone(uint32_t id, uint8_t stage, bool done);
     void SetQuestObjective(uint32_t id, uint32_t objective, uint32_t status);
     uint32_t TrackedQuest();
@@ -557,7 +618,13 @@ namespace game
     SeatState ReadSeat(TESObjectREFR* actor);
     bool SitLikeHost(TESObjectREFR* actor, TESObjectREFR* seat, uint8_t index, bool instant, const char** why);
     void GetUpLikeHost(TESObjectREFR* actor);
+#ifdef NVCOOP_LAB
+    bool ClearSeatSpot(TESObjectREFR* actor);
+#endif
     void StepSit(TESObjectREFR* actor);
+#ifdef NVCOOP_LAB
+    std::string CellActorsText(bool withSeats = false);   // the actors in our cell, their seat state, and its seats and beds
+#endif
     void GetOutOfSeatNow(TESObjectREFR* actor);
     void SetCopySeat(TESObjectREFR* actor, uint32_t seat, bool held);
     void SeatCounts(uint32_t& sitsRefused, uint32_t& getUpsRefused);
@@ -657,6 +724,11 @@ namespace game
     void SetPuppetTurns(uint32_t refId, bool ours);
     bool HookCopyTurning();
     bool HookHeldTargets();
+#ifdef NVCOOP_LAB
+    extern bool g_labCutAgain;   // tests: CutLimb cuts a gone limb again (a doubled piece)
+#else
+    inline constexpr bool g_labCutAgain = false;
+#endif
     bool LeavingThroughDoor();
     float Aggression(TESObjectREFR* actor);
     void SetAggression(TESObjectREFR* actor, float value);

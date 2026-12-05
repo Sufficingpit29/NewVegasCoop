@@ -144,6 +144,9 @@ namespace game
         Script* g_questObject = nullptr;
         Script* g_itemCount = nullptr;
         Script* g_sitNearest = nullptr;
+#ifdef NVCOOP_LAB
+        Script* g_placeUse = nullptr;
+#endif
         Script* g_reviveBar = nullptr;
         Script* g_talkText[kTalkSlots] = {};
         Script* g_talkPlace[kTalkSlots] = {};
@@ -1277,6 +1280,21 @@ namespace game
                 "  SetUIFloat \"" + bar + "/visible\" iShow\n"
                 "End\n");
         }
+#ifdef NVCOOP_LAB
+        g_placeUse = Compile("place and use",
+            "ref rBase\n"
+            "int iKill\n"
+            "ref rMade\n"
+            "Begin Function {rBase, iKill}\n"
+            "  set rMade to PlaceAtMe rBase 1\n"
+            "  if iKill\n"
+            "    rMade.Kill\n"
+            "  else\n"
+            "    rMade.Activate player 1\n"
+            "  endif\n"
+            "  SetFunctionValue rMade\n"
+            "End\n");
+#endif
         g_sitNearest = Compile("sit nearest",
             "ref rActor\n"
             "ref rChair\n"

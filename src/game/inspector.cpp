@@ -104,6 +104,23 @@ namespace game
         return speed > 0 && speed < 10000 ? speed : 0;
     }
 
+    // for tests: every animation sequence playing on an actor, as named
+#ifdef NVCOOP_LAB
+    std::string PlayingAnimNames(TESObjectREFR* ref)
+    {
+        std::string out;
+        const void* anim = IsActor(ref) ? AnimDataOf(static_cast<Actor*>(ref)) : nullptr;
+        for (int i = 0; anim && i < dev::kAnimLayers; ++i)
+        {
+            const void* sequence = Field<const void*>(anim, process::kAnimSequences + 4 * i);
+            const char* name = sequence ? Field<const char*>(sequence, process::kSequenceName) : nullptr;
+            if (name && *name)
+                out += std::to_string(i) + "=" + name + " | ";
+        }
+        return out.empty() ? "nothing" : out;
+    }
+#endif
+
     std::vector<std::string> ModAnimFiles(TESObjectREFR* ref)
     {
         std::vector<std::string> files;
@@ -293,4 +310,30 @@ namespace game
         return id;
     }
 
+#ifdef NVCOOP_LAB
+    std::string AnimLayersText(TESObjectREFR* ref)
+    {
+        const void* anim = IsActor(ref) ? AnimDataOf(static_cast<Actor*>(ref)) : nullptr;
+        if (!anim)
+            return "";
+        constexpr uint32_t kSequenceWeight = 0x1C, kSequenceTime = 0x3C;   // NiControllerSequence
+        std::string out;
+        char buf[200];
+        for (int i = 0; i < 8; ++i)
+        {
+            const void* sequence = Field<const void*>(anim, process::kAnimSequences + 4 * i);
+            if (!sequence)
+                continue;
+            const char* name = Field<const char*>(sequence, process::kSequenceName);
+            std::string file = name ? name : "?";
+            size_t slash = file.find_last_of("\\/");
+            if (slash != std::string::npos)
+                file = file.substr(slash + 1);
+            snprintf(buf, sizeof(buf), "%d:%s@%.3f*%.2f/%u;", i, file.c_str(), Field<float>(sequence, kSequenceTime),
+                Field<float>(sequence, kSequenceWeight), Field<uint32_t>(sequence, process::kSequenceState));
+            out += buf;
+        }
+        return out;
+    }
+#endif
 }

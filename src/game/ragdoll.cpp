@@ -447,6 +447,34 @@ namespace game
         out = std::move(r);
     }
 
+#ifdef NVCOOP_LAB
+    namespace
+    {
+        void CollectBodies(char* object, int depth, std::string& out)
+        {
+            char* node = AsNode(object);
+            if (!node || depth > 64 || out.size() > 6000)
+                return;
+            if (BodyOf(node))
+            {
+                const char* name = *reinterpret_cast<const char* const*>(node + kName);
+                char* parent = *reinterpret_cast<char**>(node + 0x18);
+                char* grand = parent ? *reinterpret_cast<char**>(parent + 0x18) : nullptr;
+                const char* pn = parent ? *reinterpret_cast<const char* const*>(parent + kName) : nullptr;
+                const char* gn = grand ? *reinterpret_cast<const char* const*>(grand + kName) : nullptr;
+                char one[200];
+                std::snprintf(one, sizeof(one), "%s<%s<%s @%d; ", name ? name : "?", pn ? pn : "?", gn ? gn : "?", depth);
+                out += one;
+            }
+            char* const* children = *reinterpret_cast<char* const* const*>(node + layout::kNiNodeChildren);
+            uint16_t slots = *reinterpret_cast<const uint16_t*>(node + layout::kNiNodeChildSlots);
+            for (uint16_t i = 0; children && slots <= 512 && i < slots; ++i)
+                if (children[i])
+                    CollectBodies(children[i], depth + 1, out);
+        }
+    }
+#endif
+
     int HideDoubledLimbPieces(TESObjectREFR* actor)
     {
         char* root = actor ? AsNode(reinterpret_cast<char*>(actor->GetNiNode())) : nullptr;
@@ -484,6 +512,85 @@ namespace game
         }
         return hidden;
     }
+
+#ifdef NVCOOP_LAB
+    // tests: every severed-limb piece in a body's 3D ("DismemberedLimbN <part>" nodes), counted by name: two of the
+    // same name = a doubled limb (the bone list drops repeated names, so this counts them)
+    std::string LimbPiecesText(TESObjectREFR* actor)
+    {
+        char* root = actor ? reinterpret_cast<char*>(actor->GetNiNode()) : nullptr;
+        if (!root)
+            return "no 3D";
+        std::map<std::string, int> count;
+        std::vector<std::pair<char*, int>> stack{{root, 0}};
+        while (!stack.empty())
+        {
+            auto [object, depth] = stack.back();
+            stack.pop_back();
+            char* node = AsNode(object);
+            if (!node || depth > 48)
+                continue;
+            const char* name = *reinterpret_cast<const char* const*>(node + kName);
+            if (name && std::strncmp(name, "DismemberedLimb", 15) == 0)
+            {
+                if (!(*reinterpret_cast<const uint32_t*>(node + 0x30) & 1))   // shown ones only (a hidden double isn't)
+                    ++count[name];
+                continue;   // its own bones below aren't pieces
+            }
+            char* const* children = *reinterpret_cast<char* const* const*>(node + layout::kNiNodeChildren);
+            uint16_t slots = *reinterpret_cast<const uint16_t*>(node + layout::kNiNodeChildSlots);
+            if (!children || slots > 512)
+                continue;
+            for (uint16_t i = 0; i < slots; ++i)
+                if (children[i])
+                    stack.push_back({children[i], depth + 1});
+        }
+        if (count.empty())
+            return "none";
+        std::string out;
+        for (const auto& [name, n] : count)
+            out += (out.empty() ? "" : "; ") + name + " x" + std::to_string(n);
+        return out;
+    }
+
+    std::string BodyNodesText(TESObjectREFR* actor)
+    {
+        std::string out;
+        if (char* root = actor ? reinterpret_cast<char*>(actor->GetNiNode()) : nullptr)
+            CollectBodies(root, 0, out);
+        return out;
+    }
+
+    int ShoveBody(TESObjectREFR* actor, float x, float y, float z)
+    {
+        int n = 0;
+        const float push[3] = {x, y, z};
+        for (const auto& b : Bones(actor))
+            if (void* body = BodyOf(b.second))
+            {
+                reinterpret_cast<void(__thiscall*)(void*, int)>(0x00561580)(body, 1);   // wake it
+                reinterpret_cast<void(__thiscall*)(void*, const float*)>(0x009B0BF0)(body, push);   // ApplyLinearImpulseNi
+                ++n;
+            }
+        return n;
+    }
+
+    std::string AllBonesText(TESObjectREFR* actor)
+    {
+        std::vector<std::pair<std::string, char*>> all = Bones(actor);   // what poses carry (cut-off pieces included)
+        std::string out;
+        char one[96];
+        for (const auto& [name, node] : all)
+        {
+            if (Skip(name.c_str()))
+                continue;
+            const float* t = reinterpret_cast<const float*>(node + kWorldTranslate);
+            std::snprintf(one, sizeof(one), "%s=%.1f,%.1f,%.1f;", name.c_str(), t[0], t[1], t[2]);
+            out += one;
+        }
+        return out;
+    }
+#endif
 
     void* FindBone(TESObjectREFR* actor, const char* bone)
     {

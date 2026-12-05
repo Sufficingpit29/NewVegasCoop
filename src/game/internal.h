@@ -176,6 +176,9 @@ namespace game
     extern Script* g_questObject;
     extern Script* g_itemCount;
     extern Script* g_sitNearest;
+#ifdef NVCOOP_LAB
+    extern Script* g_placeUse;
+#endif
     extern Script* g_reviveBar;
     extern Script* g_talkText[kTalkSlots];
     extern Script* g_talkPlace[kTalkSlots];

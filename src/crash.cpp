@@ -311,7 +311,11 @@ namespace
         int reports = 0, thisFreeze = 0;
         DWORD nextLook = 0;
         bool letGo = false;
+#ifdef NVCOOP_LAB
+        constexpr int kMaxReports = 30;   // the test rig reads more of them
+#else
         constexpr int kMaxReports = 5;
+#endif
         for (;;)
         {
             Sleep(250);

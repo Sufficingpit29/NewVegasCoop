@@ -84,9 +84,20 @@ struct Config
     bool skipDlcPopups = true;
     bool farCells = true;
     bool labChannel = false;
+#ifdef NVCOOP_LAB
+    std::string labPipe = "NVCoopLab";
+    bool testWindow = false;
+#endif
     bool faceTone = true;
     bool showFriendsMarkers = true;
     bool sharedKarma = false;
+#ifdef NVCOOP_LAB
+    bool focusInput = false;   // keyboard / mouse only while this game is in front (two copies on one PC)
+    bool testMute = false;   // mute this game in the Windows mixer (test copies)
+    std::string testDocuments;   // test copies' own Documents folder (My Games, saves)
+    std::string testAppData;   // test copies' own AppData (plugins.txt) when run without MO2
+    int testWindowPlace = 0;   // 0 corner (background), 1 left half, 2 right half (in front, visible)
+#endif
     net::FakeLag fakeLag;
     bool lanCoop = false;
     bool ipHosting = false;

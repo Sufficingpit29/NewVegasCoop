@@ -2948,6 +2948,10 @@ namespace coop
 
     void Coop::GroupTravels(uint8_t leader, const Pose& to, uint32_t now)
     {
+#ifdef NVCOOP_LAB
+        if (!m_groupTravel)   // tests: players placed apart on purpose
+            return;
+#endif
         if (m_hasGroupPlace && now - m_groupMovedAt < m_travelCooldownMs)
         {
             if (!SamePlace(to, m_groupPlace))

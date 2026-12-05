@@ -158,6 +158,21 @@ namespace game
         static constexpr uint32_t kAwayEveryMs = 5000;
         bool OursIsMade(uint32_t ref) const;
         static inline uint32_t s_labSteps = 15;
+    public:
+#ifdef NVCOOP_LAB
+        static inline uint32_t s_labNoShare = 0;   // tests: the host leaves this NPC out of what it shares
+        static inline bool s_labNoHolds = false;   // for tests: holding unshared NPCs switched off
+#else
+        static constexpr uint32_t s_labNoShare = 0;
+        static constexpr bool s_labNoHolds = false;
+#endif
+        // tests: how unshared NPCs near us are held (bits): 1 puppet, 2 ghost and combat off, 4 restrained
+#ifdef NVCOOP_LAB
+        static inline int s_labHoldParts = 0;
+#else
+        static constexpr int s_labHoldParts = 0;
+#endif
+    private:
         uint32_t m_nextMakeAt = 0;
         uint32_t m_lastMakeLook = 0;
         uint32_t m_nextLimbHeal = 0, m_limbsHealed = 0;

@@ -346,6 +346,8 @@ namespace game
         std::vector<uint32_t> spaces;
         for (size_t i : coop::PickNpcs(candidates, coop::kMaxSharedNpcs))
         {
+            if (s_labNoShare && found[i].second.second.ref == s_labNoShare)
+                continue;
             spaces.push_back(found[i].second.first);
             npcs.push_back(found[i].second.second);
         }
@@ -638,7 +640,7 @@ namespace game
 
     void Npcs::HoldUnshared(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns)
     {
-        if (coop.GetRole() != coop::Role::Friend || !coop.InGame())
+        if (coop.GetRole() != coop::Role::Friend || !coop.InGame() || s_labNoHolds)
         {
             if (m_holds.Count())
                 ReleaseHolds();
@@ -783,6 +785,19 @@ namespace game
                 snprintf(who, sizeof(who), "%s (%08X, held)", Name(actor), ref);
                 h.puppet.Start(who, kPuppetStatsEveryMs);
                 m_holds.NoteGhost(ref, IsGhost(actor));
+#ifdef NVCOOP_LAB
+                if (s_labHoldParts & 2)
+                {
+                    SetCombatOff(actor, true);
+                    SetGhost(actor, true);
+                }
+                uint32_t bits = 0;
+                if ((s_labHoldParts & 4) && AiStateBits(actor, bits) && !(bits & 8))
+                {
+                    SetRestrained(actor, true);
+                    h.restrainedByUs = true;
+                }
+#endif
                 ++m_holdsStarted;
                 LOG_INFO("NPCs: %s (%08X) is near us but the host's game doesn't share it (not running it there); "
                     "held still", Name(actor), ref);
@@ -819,6 +834,10 @@ namespace game
                 h.spot = at;
                 LOG_DEBUG("NPCs: %s (%08X), held, came back into our view; held where it is", Name(actor), ref);
             }
+#ifdef NVCOOP_LAB
+            if ((s_labHoldParts & 1) && Is3DLoaded(actor) && at.space == h.spot.space)
+                h.puppet.Update(actor, h.spot, now);
+#endif
         }
     }
 
@@ -831,12 +850,22 @@ namespace game
         TESObjectREFR* actor = LookupRef(ref);
         if (actor && !IsActor(actor))
             actor = nullptr;
+#ifdef NVCOOP_LAB
+        if (actor && (s_labHoldParts & 2))
+            SetGhost(actor, held.wasGhost);
+#endif
         if (actor && it->second.restrainedByUs)
             SetRestrained(actor, false);
         if (nowOurCopy)
             LOG_INFO("NPCs: %08X, held, is shared by the host now", ref);
         else if (actor)
         {
+#ifdef NVCOOP_LAB
+            if (s_labHoldParts & 1)
+                it->second.puppet.Release(actor);
+            if (s_labHoldParts & 2)
+                SetCombatOff(actor, false);
+#endif
             LOG_DEBUG("NPCs: %08X, held, is let go (gone from near us)", ref);
         }
         if (actor && !nowOurCopy && IsDead(actor) && (ref >> 24) != 0xFF && m_heldDeaths.size() < 64)

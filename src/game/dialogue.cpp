@@ -379,6 +379,33 @@ namespace game
             Name(speaker), putBack, gainedXp, gainedKarma);
     }
 
+#ifdef NVCOOP_LAB
+    std::string Dialogue::LabSay(uint32_t infoId, bool onEnd, uint32_t hostSpeaker)
+    {
+        Dialogue* d = g_dialogue;
+        if (!d || !d->m_coop || !d->m_npcs)
+            return "no dialogue hook";
+        void* info = TopicInfo(infoId);
+        TESObjectREFR* speaker = d->m_npcs->Local(hostSpeaker);
+        if (!speaker)
+            speaker = LookupRef(hostSpeaker);
+        if (!info || !speaker || !IsActor(speaker))
+            return !info ? "not a dialogue line" : "no such speaker here";
+        if (!HasResultScript(info, onEnd))
+            return "no script";
+        RunOriginal(info, onEnd ? 1 : 0, speaker);
+        if (d->m_coop->GetRole() != coop::Role::Host)
+        {
+            d->m_coop->SetMyConversation(true, hostSpeaker);   // as a picked line: the host takes lines from talkers
+            d->m_reportedTalking = true;
+            d->m_reportedNpc = hostSpeaker;
+            d->m_coop->SendDialogueLine({infoId, onEnd, hostSpeaker});
+        }
+        LOG_INFO("Lab: said line %08X (%s) to %s", infoId, onEnd ? "end" : "start", Name(speaker));
+        return "said";
+    }
+#endif
+
     void Dialogue::LabRun(uint32_t info, bool onEnd, uint32_t speaker)
     {
         if (g_dialogue && g_dialogue->m_coop)

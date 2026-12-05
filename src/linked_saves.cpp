@@ -2,6 +2,9 @@
 
 #include "nvse/PluginAPI.h"
 #include "config.h"
+#ifdef NVCOOP_LAB
+#include "dev/test_documents.h"
+#endif
 #include "net/session.h"
 #include "coop/activator_uses.h"
 #include "coop/clock.h"
@@ -94,10 +97,17 @@
 
     std::string SavesFolder()
     {
+#ifdef NVCOOP_LAB
+        std::string documents = dev::DocumentsFolder();   // the test copy's own when TestDocuments is set
+        if (documents.empty())
+            return "";
+        return documents + "\\My Games\\FalloutNV\\Saves\\";
+#else
         char documents[MAX_PATH];
         if (FAILED(SHGetFolderPathA(nullptr, CSIDL_PERSONAL, nullptr, 0, documents)))
             return "";
         return std::string(documents) + "\\My Games\\FalloutNV\\Saves\\";
+#endif
     }
 
     std::string OurMatchOf(const std::string& host, const std::string& hostSave)
