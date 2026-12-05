@@ -71,5 +71,7 @@ namespace game
 
         std::map<uint8_t, Entry> m_entries;
         std::map<uint8_t, bool> m_tooFar;
+        struct Leave { uint32_t at = 0; uint32_t space = 0; float x = 0, y = 0; bool placed = false, wentSilent = false; };
+        std::map<uint8_t, Leave> m_leaving;
     };
 }

@@ -45,6 +45,7 @@ namespace coop
             return true;
         }
 
+        uint32_t HeardAt() const { return m_heardAt; }
 
         void Clear() { m_heardAt = 0; m_count = 0; m_hasOffset = false; m_delay = kDelayMs; m_interval = 50; m_jitter = 0; }
         uint32_t DelayMs() const { return static_cast<uint32_t>(m_delay + 0.5f); }

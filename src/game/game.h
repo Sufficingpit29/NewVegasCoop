@@ -81,6 +81,7 @@ namespace game
     std::vector<uint32_t> Teammates();
     void SetPersistent(TESObjectREFR* ref, bool on);
     std::vector<uint32_t> ScriptedObjectsIn(uint32_t space, size_t max);
+    bool IsDeleted(const TESObjectREFR* ref);
     bool IsWaiting(TESObjectREFR* ref);
     void SetWaiting(TESObjectREFR* ref, bool waiting);
     TESForm* FollowPackage(TESObjectREFR* target);
@@ -378,6 +379,7 @@ namespace game
     void SetDetectionAnchors(const std::vector<uint32_t>& refs);
     std::string DetectionStats();
     std::string SightTest(uint32_t watcherId, uint32_t targetId);
+    bool Sees(TESObjectREFR* watcher, TESObjectREFR* target);   // the engine's sight ray, high-process watchers only
     bool InstallLoadFormGuard();
     bool InstallPackageGuard();
     struct TalkLogLook
@@ -645,6 +647,7 @@ namespace game
     void SetPuppetTurns(uint32_t refId, bool ours);
     bool HookCopyTurning();
     bool HookHeldTargets();
+    bool LeavingThroughDoor();
     float Aggression(TESObjectREFR* actor);
     void SetAggression(TESObjectREFR* actor, float value);
     bool CanRaiseAlarm(TESObjectREFR* actor);

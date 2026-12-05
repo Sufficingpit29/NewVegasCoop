@@ -105,6 +105,7 @@
     bool g_reportLoad = false;
     bool g_loadWatch = false;
     bool g_worldLoaded = false;
+    uint32_t g_worldLoadedAt = 0;
     bool g_waitingForIntro = false;
     bool g_startSoon = false;
     uint32_t g_nextIntroCheck = 0;
@@ -115,6 +116,21 @@
     bool g_hasTravel = false;
     uint32_t g_travelAt = 0;
     int g_countdownLeft = 0;
+    bool g_travelNoticed = false;
+    uint32_t g_travelNoticeUntil = 0;
+
+    std::string KeyName(int scan)
+    {
+        static const char* const kRows[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+        static const int kFirst[] = {0x02, 0x10, 0x1E, 0x2C};
+        for (int row = 0; row < 4; ++row)
+        {
+            int at = scan - kFirst[row];
+            if (at >= 0 && at < static_cast<int>(std::strlen(kRows[row])))
+                return std::string(1, kRows[row][at]);
+        }
+        return "the travel key";
+    }
     constexpr int kFollowSeconds = 4;
     dev::LabChannel g_lab;
     bool g_loadingSave = false;
@@ -138,8 +154,9 @@
     uint8_t g_partyPerksLogged = 0xFF, g_othersPerksLogged = 0xFF;
     bool g_fovAfterLoad = false;
 
-    struct HeldTo { uint8_t player; TESObjectREFR* target; };
+    struct HeldTo { uint8_t player; TESObjectREFR* target; uint32_t since = 0; };
     std::map<uint32_t, HeldTo> g_forced;
+    constexpr uint32_t kHeldStartMs = 3000;
     struct FriendKill { coop::CopyKill kill; uint32_t since = 0; };
     std::map<uint32_t, FriendKill> g_friendKills;
     constexpr size_t kMaxFriendKills = 64;
@@ -1076,6 +1093,7 @@ namespace
         game::ForgetPuppetLooks();
         g_notedMade.clear();
         g_worldLoaded = true;
+        g_worldLoadedAt = GetTickCount();
         g_startSoon = true;
         g_nextIntroCheck = GetTickCount() + 1000;
     }
@@ -1107,19 +1125,62 @@ namespace
             g_hasTravel = true;
             g_travelAt = now + kFollowSeconds * 1000;
             g_countdownLeft = kFollowSeconds;
-            LOG_INFO("%s went to place %08X; following in %d s", g_coop.NameOf(leader).c_str(), to.space,
-                kFollowSeconds);
+            std::string who = g_coop.NameOf(leader);
+            if (g_config.travelMode == 2 && g_coop.SplitZones())
+            {
+                g_hasTravel = false;
+                g_coop.StayHere();
+                LOG_INFO("%s went to place %08X; staying here (When Another Player Travels: off)", who.c_str(), to.space);
+                return;
+            }
+            g_travelNoticed = g_config.travelMode == 0 && g_coop.SplitZones();
+            const char* doing = g_travelNoticed ? "the notice is up (their key goes with them)" : "following";
+            LOG_INFO("%s went to place %08X; %s", who.c_str(), to.space, doing);
+            if (g_travelNoticed)
+                g_coop.DontWaitForUs();
+            if (g_travelNoticed)
+            {
+                g_travelNoticeUntil = now + static_cast<uint32_t>(g_config.travelSeconds) * 1000;
+                game::Notify((who + " went somewhere else. Press " + KeyName(g_config.travelKey) +
+                    " to go with them.").c_str(), 6.0f);
+            }
         }
         if (!g_hasTravel)
             return;
+        if (g_travelNoticed)
+        {
+            bool go = !game::InMenu() && !game::ChatTyping() && game::IsKeyPressed(g_config.travelKey);
+            if (!go)
+            {
+                if (!coop::IsDue(now, g_travelNoticeUntil))
+                    return;
+                g_travelNoticed = false;
+                g_hasTravel = false;
+                g_coop.StayHere();
+                LOG_INFO("Travel: the notice ran out; staying here");
+                return;
+            }
+            g_travelNoticed = false;
+            g_travelAt = now;
+            g_countdownLeft = 0;
+            LOG_INFO("Travel: the travel key was pressed; going with them");
+        }
         std::string name = g_coop.NameOf(g_travelLeader);
         if (g_countdownLeft > 0 && coop::IsDue(now, g_travelAt - g_countdownLeft * 1000))
         {
             game::Notify(("Following " + name + " in " + std::to_string(g_countdownLeft)).c_str(), 0.9f);
             --g_countdownLeft;
         }
-        if (!coop::IsDue(now, g_travelAt) || game::InMenu())
+        static bool s_menuNoticed = false;
+        if (coop::IsDue(now, g_travelAt) && game::InMenu() && !s_menuNoticed)
+        {
+            s_menuNoticed = true;
+            game::Notify((name + " went somewhere else: close the menu to follow").c_str(), 4.0f);
+            LOG_INFO("Travel: a menu is up; following %s once it closes", name.c_str());
+        }
+        if (!coop::IsDue(now, g_travelAt) || game::InMenu() || now - g_worldLoadedAt < 4000)
             return;
+        s_menuNoticed = false;
         g_hasTravel = false;
         if (!game::TravelTo(g_travel))
         {
@@ -1344,6 +1405,21 @@ namespace
         g_killCredits.Hit(hit.targetRef, hit.playerId, GetTickCount());
         game::ApplyHit(target, by, hit.damage);
         g_threats.Hurt(hit.targetRef, hit.playerId, hit.damage, GetTickCount());
+        coop::Pose me;
+        if (!game::IsDead(target) && !game::IsTeammate(target) && by && game::CombatTarget(target) != game::RefId(by) &&
+            game::GetPose(game::Player(), me) && me.space != at.space)
+        {
+            float own = game::Aggression(target);
+            if (own >= 0 && own < 2 && !g_ownAggression.count(hit.targetRef))
+            {
+                g_ownAggression[hit.targetRef] = own;
+                game::SetAggression(target, 2);
+            }
+            game::ForceTarget(target, by, true);
+            g_forced[hit.targetRef] = HeldTo{hit.playerId, by, GetTickCount()};
+            LOG_INFO("Combat: %s (%08X), hit by %s where we aren't, fights them", game::Name(target), hit.targetRef,
+                g_coop.NameOf(hit.playerId).c_str());
+        }
         if (hit.killed && g_friendKills.size() < kMaxFriendKills)
             g_friendKills.try_emplace(hit.targetRef, FriendKill{{}, GetTickCount()});
     }
@@ -1453,6 +1529,16 @@ namespace
             g_coop.SetFighting(id, enemies.count(id) > 0);
     }
 
+    bool FightsFriendHere(uint32_t enemy, const coop::Pose& at, const coop::Pose& me)
+    {
+        auto held = g_forced.find(enemy);
+        if (held == g_forced.end() || held->second.player == coop::kHostPlayerId || me.space == at.space)
+            return false;
+        coop::Pose them;
+        TESObjectREFR* who = held->second.target;
+        return who && !game::IsDead(who) && game::GetPose(who, them) && them.space == at.space;
+    }
+
     void TakeInPartyFights(uint32_t now)
     {
         std::map<uint32_t, uint8_t> party{{game::RefId(game::Player()), coop::kHostPlayerId}};
@@ -1468,6 +1554,37 @@ namespace
             if (on == party.end() || party.count(ref) || g_threats.Has(ref) || game::IsDead(a) || game::IsTeammate(a))
                 continue;
             g_threats.Hurt(ref, on->second, 0.5f, now);
+        }
+    }
+
+    void SpotFriendsWhereWeArent(uint32_t now, const coop::Pose& me)
+    {
+        constexpr float kSpotRange = 2000.0f;
+        std::vector<TESObjectREFR*> actors;
+        for (const auto& [id, remote] : g_coop.Remotes())
+        {
+            TESObjectREFR* friendChar = g_standIns.Character(id);
+            coop::Pose them;
+            if (id == coop::kHostPlayerId || !friendChar || game::IsDead(friendChar) || !game::GetPose(friendChar, them) ||
+                them.space == me.space)
+                continue;
+            if (actors.empty())
+                game::NearbyActors(actors);
+            for (TESObjectREFR* a : actors)
+            {
+                coop::Pose at;
+                uint32_t ref = game::RefId(a);
+                if (a == game::Player() || g_standIns.IsStandIn(a) || g_forced.count(ref) || game::IsDead(a) ||
+                    game::IsTeammate(a) || game::CombatTarget(a) || !game::GetPose(a, at) || at.space != them.space ||
+                    std::hypot(at.x - them.x, at.y - them.y) > kSpotRange || !game::WouldAttackPlayer(a) ||
+                    !game::Sees(a, friendChar))
+                    continue;
+                game::ForceTarget(a, friendChar, true);
+                g_forced[ref] = HeldTo{id, friendChar, now};
+                g_threats.Hurt(ref, id, 1.0f, now);
+                LOG_INFO("Combat: %s (%08X) sees %s's character where we aren't, and attacks them", game::Name(a), ref,
+                    g_coop.NameOf(id).c_str());
+            }
         }
     }
 
@@ -1497,9 +1614,14 @@ namespace
         if (!coop::IsDue(now, g_nextThreatLook))
             return;
         g_nextThreatLook = now + 1000;
+        SpotFriendsWhereWeArent(now, me);
         TakeInPartyFights(now);
         for (uint32_t enemy : g_threats.Stale(now))
         {
+            TESObjectREFR* e = game::LookupRef(enemy);
+            coop::Pose at;
+            if (e && !game::IsDead(e) && game::GetPose(e, at) && FightsFriendHere(enemy, at, me))
+                continue;
             LetGo(enemy);
             g_threats.Forget(enemy);
             g_hostOnly.erase(enemy);
@@ -1534,6 +1656,18 @@ namespace
             }
             if (game::IsTeammate(e) || !game::CombatTarget(e))
             {
+                auto held = g_forced.find(enemy);
+                if (held != g_forced.end() && !game::IsTeammate(e) && held->second.since &&
+                    now - held->second.since < kHeldStartMs)
+                    continue;
+                if (held != g_forced.end() && !game::IsTeammate(e) && FightsFriendHere(enemy, at, me))
+                {
+                    game::ForceTarget(e, held->second.target, true);
+                    held->second.since = now;
+                    LOG_DEBUG("Threat: %08X %s ended its fight with %s's character; it goes on (they're both there)",
+                        enemy, game::Name(e), g_coop.NameOf(held->second.player).c_str());
+                    continue;
+                }
                 LetGo(enemy);
                 continue;
             }
@@ -2175,6 +2309,9 @@ namespace
             display::Update();
         game::InstallPathAvoidFix();
         game::InstallHavokClipFix();
+        if (g_worldLoaded && !g_loadingSave && !game::InLoadingScreen() && g_coop.GetRole() == coop::Role::Host &&
+            g_coop.InGame())
+            game::StepFarInteriors();
         dev::EveryFrame();
         LARGE_INTEGER start, end;
         QueryPerformanceCounter(&start);
@@ -2230,11 +2367,18 @@ namespace
     void UpdateFreeze(uint32_t now)
     {
         bool frozen = g_coop.InGame() && g_coop.Frozen();
-        if (frozen && coop::IsDue(now, g_nextFreezeNotice))
+        static uint32_t s_frozenSince = 0;
+        if (!frozen)
+            s_frozenSince = 0;
+        else if (!s_frozenSince)
+            s_frozenSince = now ? now : 1;
+        bool together = g_config.travelMode == 1 || !g_coop.SplitZones();
+        if (frozen && now - s_frozenSince >= 1500 && coop::IsDue(now, g_nextFreezeNotice))
         {
             g_nextFreezeNotice = now + 3000;
             game::SetWorldSpeed(0.0001f);
-            game::Notify(("Waiting for " + g_coop.NameOf(g_coop.FrozenFor()) + " to finish loading...").c_str(), 3);
+            if (together)
+                game::Notify(("Waiting for " + g_coop.NameOf(g_coop.FrozenFor()) + " to finish loading...").c_str(), 3);
         }
         if (frozen == g_frozen)
             return;
@@ -2258,7 +2402,7 @@ namespace
                 game::SetFaceRemakes(g_config.faceTone);
                 LOG_INFO("Looks: skin-tone head remakes %s", g_config.faceTone ? "on" : "off (FaceTone=0)");
             }
-            if (game::InLoadingScreen() || g_hasTravel)
+            if (game::InLoadingScreen() || (g_hasTravel && !g_travelNoticed) || game::LeavingThroughDoor())
                 game::HoldFaceRemakes(GetTickCount() + 5000);
         }
         if (g_loadWatch)
@@ -2559,6 +2703,18 @@ namespace
         if (g_coop.InGame())
         {
             g_cutscene = (game::PlayerDisabledControls() & 1) && !g_downed && !g_waitForHostLoad;
+            static bool s_leaving = false;
+            bool leavingNow = game::LeavingThroughDoor() || game::InLoadingScreen();
+            if (leavingNow && !s_leaving)
+                g_coop.SendLeaving();
+            s_leaving = leavingNow;
+            for (uint8_t who : g_coop.TakeLeavings())
+            {
+                coop::Pose theirs;
+                auto remote = g_coop.Remotes().find(who);
+                bool known = remote != g_coop.Remotes().end() && remote->second.motion.Newest(theirs);
+                g_standIns.Leaving(who, now, known ? theirs.space : 0);
+            }
             g_standIns.Update(g_coop, now, me, g_cutscene);
         }
         else
@@ -2660,7 +2816,7 @@ namespace
         g_partClock.Done(kPartContainers);
         {
             static uint32_t s_itemsHeldUntil = 0;
-            if (g_hasTravel || game::InLoadingScreen())
+            if ((g_hasTravel && !g_travelNoticed) || game::InLoadingScreen())
                 s_itemsHeldUntil = now + 2000;
             if (static_cast<int32_t>(now - s_itemsHeldUntil) >= 0)
                 g_items.Update(g_coop, now);

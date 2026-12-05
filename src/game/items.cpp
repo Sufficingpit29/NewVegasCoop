@@ -77,6 +77,7 @@ namespace game
         {
             m_glides.clear();
             m_settling.clear();
+            m_placeWhenLoaded.clear();
             return;
         }
         bool host = coop.GetRole() == coop::Role::Host;
@@ -94,6 +95,24 @@ namespace game
         }
         if (host)
             HostApply(coop, now);
+        if (!m_placeWhenLoaded.empty() && coop::IsDue(now, m_nextPlaceLook))
+        {
+            m_nextPlaceLook = now + (m_arrivedAt && now - m_arrivedAt < kArrivalMs ? 0 : 500);
+            for (auto it = m_placeWhenLoaded.begin(); it != m_placeWhenLoaded.end();)
+            {
+                TESObjectREFR* ref = LookupRef(it->first);
+                if (!ref || !Is3DLoaded(ref))
+                {
+                    ++it;
+                    continue;
+                }
+                MoveTo(ref, it->second);
+                m_settling[it->first] = now;
+                LOG_DEBUG("Items: %08X placed where the other player left it, now that it's loaded here (%.0f, %.0f, %.0f)",
+                    it->first, it->second.x, it->second.y, it->second.z);
+                it = m_placeWhenLoaded.erase(it);
+            }
+        }
         Glides(now);
         TESObjectREFR* player = Player();
         if (!player || !player->parentCell)
@@ -105,6 +124,7 @@ namespace game
             m_place = place;
             m_arrivedAt = now ? now : 1;
             m_nextLook = now;
+            m_nextPlaceLook = now;
         }
         if (!coop::IsDue(now, m_nextLook))
             return;
@@ -350,6 +370,12 @@ namespace game
             return;
         TESObjectREFR* player = Player();
         float dx = player ? to.x - player->posX : 0, dy = player ? to.y - player->posY : 0;
+        if (fresh && !held && !Is3DLoaded(ref))
+        {
+            if (m_placeWhenLoaded.size() < 2048 || m_placeWhenLoaded.count(id))
+                m_placeWhenLoaded[id] = to;
+            return;
+        }
         bool arriving = m_arrivedAt && now - m_arrivedAt < kArrivalMs;
         if (fresh && (!Is3DLoaded(ref) || m_glides.size() >= kMaxGlides || dx * dx + dy * dy > kGlideRange * kGlideRange ||
             (arriving && !held)))

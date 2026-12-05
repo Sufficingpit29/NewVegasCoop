@@ -269,7 +269,9 @@ namespace coop
             }
             auto host = m_host.find(hostRef);
             if (host == m_host.end())
+            {
                 continue;
+            }
             const net::ItemState& h = host->second;
             if (!h.present)
             {

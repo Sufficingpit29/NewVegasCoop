@@ -52,6 +52,9 @@ struct Config
     int feedSeconds = 8;
     bool coopBalanced = false;
     bool friendlyFire = false;
+    int travelMode = 0;
+    int travelKey = 36;
+    int travelSeconds = 20;
     bool farAreas = true;
     bool playersCollide = false;
     bool askMode = true;

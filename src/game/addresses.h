@@ -354,6 +354,7 @@ namespace game::layout
     constexpr uintptr_t kOutdoorHavokWorld = 0x00451010;
     constexpr uintptr_t kHavokBeforeAttach = 0x00C66300;
     constexpr uintptr_t kHavokAfterAttach = 0x00C6B540;
+    constexpr uintptr_t kHavokStepSimulation = 0x00C6AE70;
     constexpr uintptr_t kCellLoadRefs = 0x00550340;
     constexpr uintptr_t kTesEnterInterior = 0x00453DC0;
     constexpr uintptr_t kTesEnterInteriorCalls[] = {0x00455ED3, 0x0093C3D4, 0x0087709C};

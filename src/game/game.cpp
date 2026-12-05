@@ -4391,6 +4391,11 @@ namespace game
             g_scripts->CallFunctionAlt(g_setPersistent, ref, 1, static_cast<uint32_t>(on ? 1 : 0));
     }
 
+    bool IsDeleted(const TESObjectREFR* ref)
+    {
+        return ref && (ref->flags & 0x20) != 0;
+    }
+
     bool IsWaiting(TESObjectREFR* ref) { return ref && Number(g_isWaiting, ref) != 0; }
 
     void SetWaiting(TESObjectREFR* ref, bool waiting)
@@ -4919,6 +4924,56 @@ namespace game
         }
     }
 
+    namespace
+    {
+        constexpr uintptr_t kDetectionConeCall = 0x008A1053;
+        uintptr_t g_coneNext = 0;
+        std::atomic<uint32_t> g_heldSeen{0};
+
+        bool __cdecl HeldSeesTarget(TESObjectREFR* watcher, TESObjectREFR* target)
+        {
+            if (!watcher || !target || HeldTargetOf(watcher->refID) != target->refID)
+                return false;
+            if (g_heldSeen++ == 0)
+                LOG_INFO("Threat: %08X sees %08X, a friend's character it's held to, wherever it faces", watcher->refID,
+                    target->refID);
+            return true;
+        }
+
+        __declspec(naked) void DetectionConeStub()
+        {
+            __asm {
+                push ecx
+                push dword ptr [ebp + 0x0C]
+                push ecx
+                call HeldSeesTarget
+                add esp, 8
+                pop ecx
+                test al, al
+                jz not_held
+                ret 8
+            not_held:
+                jmp dword ptr [g_coneNext]
+            }
+        }
+
+        void HookDetectionCone()
+        {
+            const uint8_t* at = reinterpret_cast<const uint8_t*>(kDetectionConeCall);
+            const uint8_t before[6] = {0x8B, 0x8D, 0x68, 0xFF, 0xFF, 0xFF};
+            if (std::memcmp(at - 6, before, 6) != 0 || at[0] != 0xE8)
+            {
+                LOG_WARN("Threat: the detection's view cone call isn't as expected; an NPC held to a friend's character "
+                    "sees them only when facing them");
+                return;
+            }
+            g_coneNext = HookCall(kDetectionConeCall, reinterpret_cast<const void*>(&DetectionConeStub));
+            if (g_coneNext && g_coneNext != 0x0088C570)
+                LOG_INFO("Threat: another plugin hooks the detection's view cone call too (%08X); ours passes on to it",
+                    static_cast<unsigned>(g_coneNext));
+        }
+    }
+
     bool HookHeldTargets()
     {
         static bool s_done = false;
@@ -4926,6 +4981,7 @@ namespace game
             return true;
         s_done = true;
         HookIsHostileTo();
+        HookDetectionCone();
         auto callsPick = [](uintptr_t at) {
             if (*reinterpret_cast<const uint8_t*>(at) != 0xE8)
                 return false;
@@ -4991,7 +5047,7 @@ namespace game
         bool lock = !restart && actor && target && (target == Player() || (GetPose(Player(), me) && GetPose(actor, at) &&
             me.space != at.space));
         if (g_compiled && g_forceTarget && actor)
-            g_scripts->CallFunctionAlt(g_forceTarget, actor, 1, target);
+            g_scripts->CallFunctionAlt(g_forceTarget, actor, 2, target, static_cast<uint32_t>(lock));
     }
 
     uint32_t CombatTarget(TESObjectREFR* ref)
@@ -6484,7 +6540,7 @@ namespace game
         constexpr float kNear = 6000;
         bool close = GetPose(player, me) && GetPose(target, at) && me.space == at.space &&
             std::hypot(me.x - at.x, me.y - at.y) < kNear;
-        g_scripts->CallFunctionAlt(g_hit, player, 3, target, by, FloatArg(damage));
+        g_scripts->CallFunctionAlt(close || !g_hitFight ? g_hit : g_hitFight, player, 3, target, by, FloatArg(damage));
         if (close && !fighting && CanRaiseAlarm(target) && g_assault)
         {
             g_scripts->CallFunctionAlt(g_assault, target, 0);
@@ -6793,12 +6849,30 @@ namespace game
         }
     }
 
+    bool Sees(TESObjectREFR* watcher, TESObjectREFR* target)
+    {
+        if (!IsActor(watcher) || !IsActor(target) || !Is3DLoaded(watcher) || !Is3DLoaded(target))
+            return false;
+        BaseProcess* process = static_cast<Actor*>(watcher)->baseProcess;
+        if (!process || process->processLevel != 0)
+            return false;
+        int how = 3;
+        using SightFn = bool(__thiscall*)(TESObjectREFR*, bool, TESObjectREFR*, bool, int*, bool);
+        return reinterpret_cast<SightFn>(addr::kActorSightTest)(watcher, true, target, true, &how, true);
+    }
+
     std::string SightTest(uint32_t watcherId, uint32_t targetId)
     {
         TESObjectREFR* watcher = LookupRef(watcherId);
         TESObjectREFR* target = LookupRef(targetId);
         if (!IsActor(watcher) || !IsActor(target))
             return "both must be actors here";
+        for (TESObjectREFR* who : {watcher, target})
+        {
+            BaseProcess* process = static_cast<Actor*>(who)->baseProcess;
+            if (!process || process->processLevel != 0 || !Is3DLoaded(who))
+                return "both must be loaded, high-process actors";
+        }
         int how = 3;
         using SightFn = bool(__thiscall*)(TESObjectREFR*, bool, TESObjectREFR*, bool, int*, bool);
         bool ray = reinterpret_cast<SightFn>(addr::kActorSightTest)(watcher, true, target, true, &how, true);
@@ -6807,9 +6881,13 @@ namespace game
         using ScoreFn = int(__thiscall*)(TESObjectREFR*, bool, TESObjectREFR*, bool*, bool, bool, int, bool*);
         int score = reinterpret_cast<ScoreFn>(addr::kActorDetectionScore)(watcher, true, target, &detected, false,
             false, 0, &visible);
-        char text[200];
-        snprintf(text, sizeof(text), "%08X -> %08X: ray %d (how %d), cached %d; score %d, detected %d, visible %d",
-            watcherId, targetId, ray, how, cached, score, detected, visible);
+        bool inFight = false, seenInFight = false;
+        int fightScore = reinterpret_cast<ScoreFn>(addr::kActorDetectionScore)(watcher, true, target, &inFight, false,
+            true, 0, &seenInFight);
+        char text[260];
+        snprintf(text, sizeof(text), "%08X -> %08X: ray %d (how %d), cached %d; score %d, detected %d, visible %d; as in "
+            "a fight: score %d, detected %d", watcherId, targetId, ray, how, cached, score, detected, visible, fightScore,
+            inFight);
         return text;
     }
 

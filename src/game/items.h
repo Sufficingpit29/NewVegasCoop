@@ -28,6 +28,8 @@ namespace game
         bool Following(uint32_t ref, uint32_t now) const;
         std::map<uint32_t, Glide> m_glides;
         std::map<uint32_t, uint32_t> m_settling;
+        std::map<uint32_t, coop::ItemPose> m_placeWhenLoaded;
+        uint32_t m_nextPlaceLook = 0;
         uint32_t m_place = 0, m_arrivedAt = 0;
         uint32_t m_grabbed = 0;
 

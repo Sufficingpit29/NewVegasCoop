@@ -1622,7 +1622,10 @@ namespace game
         TESObjectREFR* actor = TakeParked(from);
         bool reused = actor != nullptr;
         if (!actor)
+        {
             actor = PlaceActor(from);
+            SetPersistent(actor, true);
+        }
         if (!actor)
         {
             LOG_WARN("NPCs: couldn't make a copy of the host's %08X from %08X (not an NPC or creature here: mods "

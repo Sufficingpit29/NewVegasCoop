@@ -86,6 +86,7 @@ namespace game
         Script* g_medicine = nullptr;
         Script* g_level = nullptr;
         Script* g_hit = nullptr;
+        Script* g_hitFight = nullptr;
         Script* g_maxHealth = nullptr;
         Script* g_changeHealth = nullptr;
         Script* g_makeCompanion = nullptr;
@@ -668,11 +669,16 @@ namespace game
         g_kill = Compile("kill",
             "int iLimb\n"
             "ref rSelf\n"
+            "float fLeft\n"
             "Begin Function {iLimb}\n"
             "  SetActorRefEssential 0\n"
             "  SetGhost 0\n"
             "  set rSelf to GetSelf\n"
             "  Kill rSelf iLimb\n"
+            "  set fLeft to GetAV Health\n"
+            "  if fLeft > 0\n"
+            "    DamageAV Health fLeft\n"
+            "  endif\n"
             "End\n");
         g_unprotect = Compile("unprotect",
             "Begin Function {}\n"
@@ -680,8 +686,13 @@ namespace game
             "  SetGhost 0\n"
             "End\n");
         g_killPlain = Compile("kill plain",
+            "float fLeft\n"
             "Begin Function {}\n"
             "  Kill\n"
+            "  set fLeft to GetAV Health\n"
+            "  if fLeft > 0\n"
+            "    DamageAV Health fLeft\n"
+            "  endif\n"
             "End\n");
         g_limbsGone = Compile("limbs gone",
             "int i\n"
@@ -1362,6 +1373,13 @@ namespace game
             "  SetFunctionValue iPressed\n"
             "End\n");
         g_hit = Compile("hit",
+            "ref rTarget\n"
+            "ref rBy\n"
+            "float fDamage\n"
+            "Begin Function {rTarget, rBy, fDamage}\n"
+            "  rTarget.DamageActorValue Health fDamage\n"
+            "End\n");
+        g_hitFight = Compile("hit and fight",
             "ref rTarget\n"
             "ref rBy\n"
             "float fDamage\n"

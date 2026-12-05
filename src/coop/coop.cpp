@@ -1129,6 +1129,19 @@ namespace coop
             return;
         }
 
+        if (type == MsgType::PlayerLeaving)
+        {
+            net::PlayerLeaving m;
+            if (player.joined && Decode(r, m))
+            {
+                m.player = player.id;
+                if (m_leavings.size() < 16)
+                    m_leavings.push_back(m.player);
+                SendToJoined(Encode(m), true, peer);
+            }
+            return;
+        }
+
         if (type == MsgType::Travel)
         {
             net::Travel m;
@@ -1580,6 +1593,12 @@ namespace coop
             net::TerminalState m;
             if (m_role == Role::Friend && Decode(r, m) && m_terminals.size() < 256)
                 m_terminals.push_back(m);
+        }
+        else if (type == MsgType::PlayerLeaving)
+        {
+            net::PlayerLeaving m;
+            if (Decode(r, m) && m.player != m_myId && m_leavings.size() < 16)
+                m_leavings.push_back(m.player);
         }
         else if (type == MsgType::WorldCommand)
         {
@@ -3279,6 +3298,16 @@ namespace coop
             m_net->Send(1, Encode(m), true);
     }
 
+    void Coop::SendLeaving()
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Host)
+            SendToJoined(Encode(net::PlayerLeaving{kHostPlayerId}), true);
+        else if (m_role == Role::Friend)
+            m_net->Send(1, Encode(net::PlayerLeaving{m_myId}), true);
+    }
+
     void Coop::SendWorldCommand(const net::WorldCommand& m)
     {
         if (InGame() && m_role == Role::Host)
@@ -3795,6 +3824,13 @@ namespace coop
         m_frozenFor = waitingFor;
         LOG_INFO("Loading: %s", frozen ? ("waiting for " + NameOf(waitingFor)).c_str() : "everyone is here");
         SendToJoined(Encode(Freeze{frozen, waitingFor}), true);
+    }
+
+    void Coop::StayHere()
+    {
+        m_hasTravel = m_expecting = false;
+        SendArrived();
+        LOG_INFO("Travel: we stay here (not following the group)");
     }
 
     void Coop::SendArrived()

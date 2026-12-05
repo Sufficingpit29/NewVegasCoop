@@ -5,6 +5,7 @@
 #include "coop/coop.h"
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <vector>
 
