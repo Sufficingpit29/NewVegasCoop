@@ -124,6 +124,18 @@ namespace coop
         return plan;
     }
 
+    // which one to unload before another is added at the front and the last falls off: none (-1) when the last may go
+    template <typename T, typename Keep>
+    int UnloadBeforeAdding(T* list, unsigned size, Keep keep)
+    {
+        if (!list || !size || !list[size - 1] || !keep(list[size - 1]))
+            return -1;
+        for (unsigned i = size - 1; i-- > 0;)
+            if (list[i] && !keep(list[i]))
+                return static_cast<int>(i);
+        return -1;
+    }
+
     template <typename T>
     bool TakeOutOfList(T* list, unsigned size, T item)
     {
@@ -138,5 +150,15 @@ namespace coop
                 return true;
             }
         return false;
+    }
+
+    // what fell off the end, if anything
+    template <typename T>
+    T PutInFront(T* list, unsigned size, T item)
+    {
+        TakeOutOfList(list, size, item);
+        for (unsigned i = 0; i < size && item; ++i)
+            std::swap(list[i], item);
+        return item;
     }
 }

@@ -1,6 +1,7 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/game.h"
+#include "game/far_cells.h"
 #include "game/far_interior.h"
 #include "game/internal.h"
 #include "game/level_up.h"
@@ -1216,6 +1217,20 @@ namespace game
 
     int AnimAction(TESObjectREFR* ref) { return CurrentAction(ref); }
 
+    int KnockedState(TESObjectREFR* ref)
+    {
+        // MiddleHighProcess +0x13C (KNOCK_STATE): pushed, falling, down, getting up
+        auto* process = IsActor(ref) ? static_cast<Actor*>(ref)->baseProcess : nullptr;
+        return process && process->processLevel <= 1 ? reinterpret_cast<const uint8_t*>(process)[0x13C] : 0;
+    }
+
+
+    void KnockOver(TESObjectREFR* ref)
+    {
+        if (g_knockOver && Player() && IsActor(ref))
+            g_scripts->CallFunctionAlt(g_knockOver, Player(), 1, ref);
+    }
+
     void ConsolePrint(const char* text)
     {
         if (g_print && Player())
@@ -1448,6 +1463,11 @@ namespace game
         for (TESObjectREFR* ref : candidates)
             if ((ref->refID >> 24) != 0xFF && IsMovable(ref))
                 out.push_back(ref);
+    }
+
+    bool CanLieLoose(const TESObjectREFR* ref)
+    {
+        return ref && ref->baseForm && (ItemType(ref->baseForm->typeID, 0) || MovableType(ref->baseForm->typeID, 0));
     }
 
     bool Get3DPosition(TESObjectREFR* ref, float& x, float& y, float& z)
@@ -2125,6 +2145,15 @@ namespace game
     void ItemsNear(std::vector<TESObjectREFR*>& out, float range, bool alsoFarInteriors)
     {
         RefsNear(ItemType, 0, out, range, alsoFarInteriors);
+        if (!alsoFarInteriors)
+            return;
+        // what players dropped in the cells we run for a friend
+        std::vector<TESObjectREFR*> dropped;
+        for (const TESObjectCELL* cell : FarOutdoorCells())
+            AddRefs(cell, ItemType, 0, dropped, nullptr, 0, true);
+        for (TESObjectREFR* ref : dropped)
+            if (net::IsMadeWhilePlaying(ref->refID))
+                out.push_back(ref);
     }
 
     WorldItem ReadWorldItem(TESObjectREFR* ref)
@@ -2408,6 +2437,9 @@ namespace game
 
     namespace
     {
+        struct PendingMods { uint32_t refId; uint8_t mods; uint32_t until; };
+        std::vector<PendingMods> g_pendingMods;
+
         void SetWorldWeaponMods(TESObjectREFR* ref, uint8_t mods)
         {
             if (!ref || !ref->baseForm || ref->baseForm->typeID != kFormType_TESObjectWEAP)
@@ -2439,7 +2471,17 @@ namespace game
         }
     }
 
-    TESObjectREFR* PlaceItem(uint32_t base, int count, float x, float y, float z, uint8_t health, uint8_t mods)
+    namespace
+    {
+        bool InSameCell(float ax, float ay, float bx, float by)
+        {
+            return std::floor(ax / 4096.0f) == std::floor(bx / 4096.0f) &&
+                std::floor(ay / 4096.0f) == std::floor(by / 4096.0f);
+        }
+    }
+
+    TESObjectREFR* PlaceItem(uint32_t base, int count, float x, float y, float z, uint8_t health, uint8_t mods,
+        uint32_t space)
     {
         TESForm* form = LookupForm(base);
         NVSEArrayVarInterface::Element result;
@@ -2449,9 +2491,39 @@ namespace game
             return nullptr;
         TESForm* made = result.GetTESForm();
         TESObjectREFR* ref = made ? LookupRef(made->refID) : nullptr;
-        if (ref && mods)
-            SetWorldWeaponMods(ref, mods);
+        // made in our own cell, and SetPos leaves it there: the game then checks it against our cell's ground, and puts
+        // what lies lower back beside us
+        TESObjectCELL* cell = Player()->parentCell;
+        if (!space && cell && cell->worldSpace && !InSameCell(Player()->posX, Player()->posY, x, y))
+            space = cell->worldSpace->refID;
+        if (ref && space && !MoveIntoPlace(ref, {space, x, y, z, 0}))
+        {
+            RemoveWorldItem(ref);
+            return nullptr;
+        }
+        if (ref && mods && g_pendingMods.size() < 64)
+            g_pendingMods.push_back({ref->refID, mods, GetTickCount() + 20000});
         return ref;
+    }
+
+    void ApplyPendingWeaponMods()
+    {
+        if (g_pendingMods.empty() || InLoadingScreen())
+            return;
+        uint32_t now = GetTickCount();
+        for (auto it = g_pendingMods.begin(); it != g_pendingMods.end();)
+        {
+            TESObjectREFR* ref = LookupRef(it->refId);
+            if (!ref || static_cast<int32_t>(now - it->until) > 0)
+                it = g_pendingMods.erase(it);
+            else if (Is3DLoaded(ref))
+            {
+                SetWorldWeaponMods(ref, it->mods);
+                it = g_pendingMods.erase(it);
+            }
+            else
+                ++it;
+        }
     }
 
     void MoveItem(TESObjectREFR* ref, float x, float y, float z, float rx, float ry, float rz)
@@ -2561,6 +2633,13 @@ namespace game
         NVSEArrayVarInterface::Element result;
         return g_isTeammate && ref && IsActor(ref) && g_scripts->CallFunction(g_isTeammate, ref, nullptr, &result, 0) &&
             result.GetNumber() != 0;
+    }
+
+    // make our player let go of what they carry. Decomp: PlayerCharacter_ForcePhysicsGrabDrop 0x0095F6A0
+    void LetGoOfGrab()
+    {
+        if (Player())
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*)>(0x0095F6A0)(Player());
     }
 
     uint32_t GrabbedItem()
@@ -2853,6 +2932,78 @@ namespace game
     }
 
     bool AiThreadsRunning() { return *reinterpret_cast<const volatile uint8_t*>(addr::kAiThreadsRunning) != 0; }
+
+    // which cut limbs were blown apart (ExtraDismemberedLimbs, extra type 0x5F: its entries at +0x24 / count
+    // +0x28, each {limb index, exploded, ...})
+    uint16_t ExplodedLimbs(TESObjectREFR* ref)
+    {
+        const uint8_t* extra = ref ? reinterpret_cast<const uint8_t*>(ref->extraDataList.GetByType(0x5F)) : nullptr;
+        if (!extra)
+            return 0;
+        auto* const* entries = *reinterpret_cast<const uint8_t* const* const*>(extra + 0x24);
+        uint32_t count = *reinterpret_cast<const uint32_t*>(extra + 0x28);
+        uint16_t mask = 0;
+        for (uint32_t i = 0; entries && i < count && i < 32; ++i)
+            if (entries[i] && entries[i][0] < 15 && entries[i][1])
+                mask |= static_cast<uint16_t>(1u << entries[i][0]);
+        return mask;
+    }
+
+    uint16_t GoneLimbsMask(TESObjectREFR* ref)
+    {
+        const uint8_t* extra = ref ? reinterpret_cast<const uint8_t*>(ref->extraDataList.GetByType(0x5F)) : nullptr;
+        return extra ? *reinterpret_cast<const uint16_t*>(extra + 0x0C) & 0x7FFF : 0;
+    }
+
+    const char* LimbNode(TESObjectREFR* actor, int limb)
+    {
+        if (!IsActor(actor) || limb < 0 || limb >= 15 || !actor->baseForm)
+            return nullptr;
+        void** vtbl = *reinterpret_cast<void***>(actor->baseForm);
+        auto* parts = vtbl ? reinterpret_cast<uint8_t*(__thiscall*)(TESForm*)>(vtbl[0x180 / 4])(actor->baseForm) : nullptr;
+        uint8_t* part = parts ? *reinterpret_cast<uint8_t**>(parts + 0x34 + 4 * limb) : nullptr;
+        return part ? *reinterpret_cast<const char* const*>(part + 0x04) : nullptr;
+    }
+
+    namespace
+    {
+        std::map<uint32_t, uint32_t> g_lastCut;
+    }
+
+    bool CutRecently(const TESObjectREFR* actor, uint32_t ms)
+    {
+        auto it = actor ? g_lastCut.find(actor->refID) : g_lastCut.end();
+        return it != g_lastCut.end() && GetTickCount() - it->second < ms;
+    }
+
+    // cut one limb (body part index 0..14) off a dead character, as the game does when it's shot off:
+    // TESObjectREFR_SetDismembered (0x00572FC0) remembers it, Actor_DismemberLimb (0x008B52A0) takes it off. The part's
+    // type comes from the body part data (actor base vtable +0x180; parts at +0x34; type byte +0x63).
+    bool CutLimb(TESObjectREFR* actor, int limb, bool explode)
+    {
+        if (!IsActor(actor) || limb < 0 || limb >= 15 || !actor->baseForm || !actor->GetNiNode() || InLoadingScreen())
+            return false;
+        if ((GoneLimbsMask(actor) & (1u << limb)))
+            return true;
+        if (!static_cast<Actor*>(actor)->baseProcess)
+            return false;
+        void** vtbl = *reinterpret_cast<void***>(actor->baseForm);
+        auto* parts = vtbl ? reinterpret_cast<uint8_t*(__thiscall*)(TESForm*)>(vtbl[0x180 / 4])(actor->baseForm) : nullptr;
+        uint8_t* part = parts ? *reinterpret_cast<uint8_t**>(parts + 0x34 + 4 * limb) : nullptr;
+        if (part && !(part[0x60] & 8))
+            explode = false;
+        if (!part || !(part[0x60] & 9))
+            return false;
+        int type = part[0x63];
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, int, int, int, int, uint8_t)>(0x00572FC0)(actor, limb, 0, 0,
+            limb, explode ? 1 : 0);
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, int, int, bool, bool, bool, bool)>(0x008B52A0)(actor, type,
+            limb, explode, false, true, false);
+        if (g_lastCut.size() > 512)
+            g_lastCut.clear();
+        g_lastCut[actor->refID] = GetTickCount();
+        return true;
+    }
 
     uint16_t LimbsGone(TESObjectREFR* ref)
     {

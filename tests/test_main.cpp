@@ -1026,7 +1026,7 @@ TEST(npc_states_round_trip_and_checks)
     twice.npcs[1].ref = twice.npcs[0].ref;
     CHECK(!decodes(twice, out));
     NpcStates odd = in;
-    odd.npcs[0].flags = 0x10;
+    odd.npcs[0].flags = 0x08;
     CHECK(!decodes(odd, out));
     for (int i = 0; i < 5; ++i)
     {
@@ -2943,8 +2943,10 @@ TEST(friend_items_follow_the_host_and_send_own_pickups_and_drops)
 
     LocalItem dropped{0xFF000300, 0x4240, 24, true, 7, 8, 9, true};
     a = items.Look({dropped});
+    CHECK(a.drops.empty() && a.remove.empty());
+    a = items.Look({dropped});
     CHECK(a.drops.size() == 1 && a.drops[0].base == 0x4240 && a.drops[0].count == 24 && a.drops[0].x == 7 &&
-        a.remove == std::vector<uint32_t>{0xFF000300});
+        a.remove.empty());
     LocalItem distant{0xFF000400, 0x4240, 1, true, 900, 0, 0, false};
     a = items.Look({distant});
     CHECK(a.drops.empty() && a.remove == std::vector<uint32_t>{0xFF000400});
@@ -2952,9 +2954,10 @@ TEST(friend_items_follow_the_host_and_send_own_pickups_and_drops)
     LocalItem gun{0xFF000500, 0x4332, 1, true, 7, 8, 9, true};
     gun.health = 45;
     gun.mods = 2;
+    items.Look({gun});
     a = items.Look({gun});
     CHECK(a.drops.size() == 1 && a.drops[0].health == 45 && a.drops[0].mods == 2);
-    net::ItemState hostGun{0xFF001400, 0x4332, 1, true, 50, 0, 0};
+    net::ItemState hostGun{0xFF001400, 0x4332, 1, true, 500, 0, 0};
     hostGun.health = 30;
     hostGun.mods = 7;
     items.Heard(hostGun);
@@ -2980,6 +2983,30 @@ TEST(friend_items_follow_the_host_and_send_own_pickups_and_drops)
     CHECK(a.takes.size() == 1 && a.takes[0].ref == 0x172300 && a.takes[0].health == 55 && a.takes[0].mods == 1);
 }
 
+TEST(friend_items_copy_with_a_reused_id_is_no_drop)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    LocalItem dropped{0xFF001696, 0x15169, 5, true, 10, 0, 0, true};
+    items.Look({}, true, 1000);
+    items.Look({dropped}, true, 1100);
+    CHECK(items.Look({dropped}, true, 1300).drops.size() == 1);
+    items.Heard({0xFF00166B, 0x15169, 5, true, 10, 0, 0}, 1400);
+    CHECK(items.Look({dropped}, true, 1400).adopted.size() == 1);
+    CHECK(items.Look({}, true, 1500).takes.size() == 1);
+    items.Heard({0xFF00166B, 0x15169, 5, false, 10, 0, 0}, 1600);
+    items.Look({}, true, 1600);
+    items.Heard({0xFF00166C, 0x15169, 5, true, 20, 0, 0}, 1700);
+    CHECK(items.Look({}, true, 1700).make.size() == 1);
+    items.Made(0xFF00166C, 0xFF001696);
+    LocalItem copy{0xFF001696, 0x15169, 5, true, 20, 0, 0, true};
+    size_t drops = 0;
+    for (uint32_t t = 1800; t < 7000; t += 200)
+        drops += items.Look({copy}, true, t).drops.size();
+    CHECK(drops == 0);
+    CHECK(items.OurRefOf(0xFF00166C) == 0xFF001696);
+}
+
 TEST(item_pickups_and_drops_reach_the_host_and_items_reach_friends)
 {
     coop::Coop host, buddy;
@@ -3002,6 +3029,9 @@ TEST(item_pickups_and_drops_reach_the_host_and_items_reach_friends)
     droppedGun.health = 45;
     droppedGun.mods = 1;
     buddy.LookAtItems({{0xFF000300, 0x4240, 24, true, 7, 8, 9, true}, droppedGun}, true);
+    buddy.LookAtItems({{0xFF000300, 0x4240, 24, true, 7, 8, 9, true}, droppedGun}, true);
+    Sleep(coop::kDropSoonestMs + 20);
+    buddy.LookAtItems({{0xFF000300, 0x4240, 24, true, 7, 8, 9, true}, droppedGun}, true);
     std::vector<coop::Coop::ItemDropFrom> drops;
     CHECK(RunUntil({&host, &buddy}, [&] {
         for (auto& d : host.TakeItemDrops())
@@ -3011,6 +3041,8 @@ TEST(item_pickups_and_drops_reach_the_host_and_items_reach_friends)
     CHECK((drops.size() == 2 && drops[0].playerId == 1 && drops[0].drop.count == 24 &&
         drops[0].drop.health == net::kNoCondition && drops[1].drop.health == 45 && drops[1].drop.mods == 1));
 
+    host.SetWorldItems({}, {0xFF00131C, 0xFF001400});
+    CHECK(!RunUntil({&host, &buddy}, [&] { return !buddy.LookAtItems({}, true).remove.empty(); }, 500));
     host.SetWorldItems({});
     bool gone = false;
     CHECK(RunUntil({&host, &buddy}, [&] {
@@ -3052,11 +3084,14 @@ TEST(friend_items_real_pickups_and_quick_drops)
     a = items.Look({drop});
     CHECK(a.drops.empty());
     drop.present = true;
+    items.Look({drop});
     a = items.Look({drop});
-    CHECK((a.drops.size() == 1 && a.drops[0].count == 5 && a.remove == std::vector<uint32_t>{0xFF000300}));
+    CHECK((a.drops.size() == 1 && a.drops[0].count == 5 && a.remove.empty()));
     drop.present = false;
     a = items.Look({drop});
     CHECK(a.drops.empty());
+    items.Look({{0xFF000301, 0x4240, 1, true, 1, 1, 1, true}, {0xFF000302, 0x4241, 1, true, 2, 2, 2, true},
+        {0xFF000303, 0x15169, 2, true, 3, 3, 3, true}});
     a = items.Look({{0xFF000301, 0x4240, 1, true, 1, 1, 1, true}, {0xFF000302, 0x4241, 1, true, 2, 2, 2, true},
         {0xFF000303, 0x15169, 2, true, 3, 3, 3, true}});
     CHECK(a.drops.size() == 3);
@@ -3135,7 +3170,8 @@ TEST(friend_items_send_our_own_moves_and_follow_the_hosts)
     can.following = true;
     items.Heard({0x171CAA, 0x171CE0, 1, true, 170, 0, 0, 1.7f, 1.5f, 0}, 6500);
     a = items.Look({can}, true, 6500);
-    CHECK(a.move.empty() && a.moved.empty());
+    CHECK((a.move.size() == 1 && a.move[0].rx == 1.7f && a.moved.empty()));
+    can.rx = 1.7f;
     can.x = 400;
     items.Heard({0x171CAA, 0x171CE0, 1, true, 400, 0, 0, 1.6f, 1.5f, 0}, 7000);
     a = items.Look({can}, true, 7000);
@@ -3194,6 +3230,28 @@ TEST(friend_items_send_our_own_moves_and_follow_the_hosts)
     items.Heard({0x178A81, 0xCD5AE, 1, true, 0, 0, 9448}, 40000);
     a = items.Look({weed}, true, 40000);
     CHECK(a.move.size() == 1 && a.move[0].z == 9448);
+}
+
+TEST(friend_items_we_push_are_ours_not_put_back)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    LocalItem cup{0x171CB0, 0x171CE0, 1, true, 100, 0, 0, true};
+    items.Heard({0x171CB0, 0x171CE0, 1, true, 100, 0, 0}, 1000);
+    auto a = items.Look({cup}, true, 1000);
+    CHECK(a.moved.empty() && a.move.empty());
+    a = items.Look({cup}, true, 1500);
+    cup.x = 101;
+    items.Heard({0x171CB0, 0x171CE0, 1, true, 100, 0, 0}, 2000);
+    a = items.Look({cup}, true, 2000);
+    CHECK((a.moved.size() == 1 && a.moved[0].x == 101 && a.move.empty()));
+    LocalItem distant{0x171CB1, 0x171CE0, 1, true, 500, 0, 0, false};
+    items.Heard({0x171CB1, 0x171CE0, 1, true, 500, 0, 0}, 3000);
+    items.Look({distant}, true, 3000);
+    distant.x = 503;
+    items.Heard({0x171CB1, 0x171CE0, 1, true, 500, 0, 0}, 3500);
+    a = items.Look({distant}, true, 3500);
+    CHECK(a.moved.empty() && a.move.size() == 1 && a.move[0].x == 500);
 }
 
 TEST(friend_movables_move_both_ways_but_are_never_picked_up)
@@ -3268,7 +3326,7 @@ TEST(friends_item_moves_reach_the_host_checked)
         return false;
     }, 200);
     CHECK((moves.size() == 1 && moves[0].playerId == buddy.MyPlayerId() && moves[0].move.ref == 0x171CAA &&
-        moves[0].move.x == 300));
+        moves[0].move.x == 300 && !moves[0].unlisted));
 
     can.x = 300 + 2 * coop::kMaxItemMoveReach;
     buddy.LookAtItems({can, bottle, {0x175000, 0x32EFE, 1, true, 10, 10, 10, false}}, true);
@@ -3280,6 +3338,19 @@ TEST(friends_item_moves_reach_the_host_checked)
         return false;
     }, 300);
     CHECK(moves.empty());
+
+    coop::LocalItem crate{0x175001, 0x10A1F6, 1, true, 10, 10, 10, true};
+    crate.held = true;
+    buddy.LookAtItems({crate}, true);
+    crate.x = 200;
+    crate.held = false;
+    buddy.LookAtItems({crate}, true);
+    RunUntil({&host, &buddy}, [&] {
+        for (auto& m : host.TakeItemMoves())
+            moves.push_back(m);
+        return !moves.empty() && !moves.back().move.held;
+    });
+    CHECK(!moves.empty() && moves.back().unlisted && moves.back().move.ref == 0x175001 && moves.back().move.x == 200);
     buddy.Stop();
     host.Stop();
 }
@@ -4208,6 +4279,125 @@ TEST(chat_goes_to_everyone_through_the_host)
     host.Stop();
 }
 
+TEST(friend_drops_are_reported_while_they_fall)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    items.Look({});
+    LocalItem gun{0xFF000300, 0x4332, 1, true, 100, 100, 50, true};
+    CHECK(items.Look({gun}).drops.empty());
+    gun.z = 20;
+    auto a = items.Look({gun});
+    CHECK((a.drops.size() == 1 && a.drops[0].z == 20 && a.remove.empty()));
+    gun.z = 5;
+    CHECK(items.Look({gun}).drops.empty());
+    LocalItem stim{0xFF000301, 0x15169, 1, true, 0, 0, 40, true};
+    CHECK(items.Look({stim}).drops.empty());
+    stim.present = false;
+    CHECK(items.Look({stim}).drops.empty());
+    stim.present = true;
+    stim.z = 10;
+    CHECK(items.Look({stim}).drops.empty());
+    LocalItem carried{0xFF000302, 0x4240, 3, true, 0, 0, 0, true};
+    size_t sent = 0;
+    for (int i = 0; i < coop::kDropMaxLooks; ++i)
+    {
+        carried.x = static_cast<float>(i * 50);
+        sent += items.Look({carried}).drops.size();
+    }
+    CHECK(sent == 1);
+}
+
+TEST(npc_pose_round_trip_and_checks)
+{
+    NpcPose in;
+    in.ref = 0xFF001234;
+    in.bonesHash = 0xABCDEF01;
+    in.x = -70974.5f; in.y = 2329.5f; in.z = 8380.0f;
+    in.rootX = 1.5f; in.rootY = -2.5f; in.rootZ = 3.25f;
+    for (int i = 0; i < 22 * 4; ++i)
+        in.quats.push_back(static_cast<int16_t>(i * 300 - 13000));
+    for (int i = 0; i < 22 * 7; ++i)
+        in.world.push_back(static_cast<int16_t>(i * 200 - 15000));
+    Bytes b = Encode(in);
+    Reader r(b);
+    MsgType type;
+    NpcPose out;
+    CHECK(r.Type(type) && type == MsgType::NpcPose && Decode(r, out));
+    CHECK(out.ref == in.ref && out.bonesHash == in.bonesHash && out.rootZ == 3.25f && out.x == in.x && out.z == in.z &&
+        out.quats == in.quats && out.world == in.world);
+    NpcPose short_ = in;
+    short_.world.resize(5);
+    Bytes b3 = Encode(short_);
+    Reader r3(b3);
+    CHECK(r3.Type(type) && Decode(r3, out) && out.world.empty());
+    NpcPose bad = in;
+    bad.rootX = NAN;
+    Bytes b2 = Encode(bad);
+    Reader r2(b2);
+    CHECK(r2.Type(type) && !Decode(r2, out));
+}
+
+TEST(friend_drops_not_placed_yet_are_never_reported)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    items.Look({}, true, 1000);
+    LocalItem ammo{0xFF000300, 0x4240, 32, true, 0, 0, 0, true};
+    size_t reported = 0;
+    for (uint32_t t = 1000; t <= 11000; t += 500)
+        reported += items.Look({ammo}, true, t).drops.size();
+    CHECK(reported == 0);
+    ammo.x = 40; ammo.y = 50; ammo.z = 8;
+    auto a = items.Look({ammo}, true, 11500);
+    CHECK(a.drops.size() == 1 && a.drops[0].x == 40 && a.drops[0].z == 8 && a.remove.empty());
+}
+
+TEST(friend_drops_become_the_copy_of_the_hosts_item)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    items.Look({});
+    LocalItem gun{0xFF000300, 0x4332, 1, true, 100, 100, 5, true};
+    items.Look({gun});
+    auto a = items.Look({gun});
+    CHECK(a.drops.size() == 1 && a.remove.empty());
+    items.Heard({0xFF001400, 0x4332, 1, true, 110, 100, 5});
+    a = items.Look({gun});
+    CHECK((a.make.empty() && a.remove.empty() && a.adopted.size() == 1 && a.adopted[0].hostRef == 0xFF001400 &&
+        a.adopted[0].ourRef == 0xFF000300 && items.Copies() == 1));
+    CHECK((a.moved.size() == 1 && a.moved[0].ref == 0xFF001400 && a.moved[0].x == 100));
+    a = items.Look({gun});
+    CHECK(a.make.empty() && a.remove.empty() && a.drops.empty() && a.move.empty());
+
+    LocalItem rolled{0xFF000303, 0x4332, 1, true, 400, 400, 5, true};
+    items.Look({gun, rolled});
+    CHECK(items.Look({gun, rolled}).drops.size() == 1);
+    rolled.x = 700;
+    items.Look({gun, rolled});
+    items.Heard({0xFF001402, 0x4332, 1, true, 400, 400, 5});
+    a = items.Look({gun, rolled});
+    CHECK((a.make.empty() && a.adopted.size() == 1 && a.adopted[0].ourRef == 0xFF000303));
+
+    LocalItem stim{0xFF000301, 0x15169, 2, true, 0, 0, 5, true};
+    items.Look({gun, stim});
+    a = items.Look({gun, stim});
+    CHECK(a.drops.size() == 1);
+    items.Look({gun});
+    items.Heard({0xFF001401, 0x15169, 2, true, 1, 1, 5});
+    a = items.Look({gun});
+    CHECK((a.make.empty() && a.takes.size() == 1 && a.takes[0].ref == 0xFF001401));
+
+    LocalItem ammo{0xFF000302, 0x4240, 7, true, 50, 50, 5, true};
+    items.Look({gun, ammo});
+    CHECK(items.Look({gun, ammo}).drops.size() == 1);
+    size_t removed = 0;
+    for (int i = 0; i < coop::kAdoptLooks; ++i)
+        for (uint32_t r : items.Look({gun, ammo}).remove)
+            removed += r == 0xFF000302;
+    CHECK(removed == 1);
+}
+
 TEST(friend_items_drops_with_reused_ids_are_still_sent)
 {
     using coop::LocalItem;
@@ -4215,12 +4405,14 @@ TEST(friend_items_drops_with_reused_ids_are_still_sent)
     items.Look({});
 
     LocalItem first{0xFF000300, 0x4240, 5, true, 7, 8, 9, true};
+    items.Look({first});
     auto a = items.Look({first});
     CHECK(a.drops.size() == 1);
     LocalItem gone = first;
     gone.present = false;
     items.Look({gone});
     LocalItem second{0xFF000300, 0x15169, 1, true, 7, 8, 9, true};
+    items.Look({second});
     a = items.Look({second});
     CHECK((a.drops.size() == 1 && a.drops[0].base == 0x15169));
 
@@ -4232,6 +4424,7 @@ TEST(friend_items_drops_with_reused_ids_are_still_sent)
     a = items.Look({});
     CHECK(a.takes.size() == 1);
     LocalItem reused{0xFF000400, 0x4240, 20, true, 5, 5, 5, true};
+    items.Look({reused});
     a = items.Look({reused});
     CHECK((a.drops.size() == 1 && a.drops[0].base == 0x4240 && a.drops[0].count == 20));
     items.Heard({0xFF00131C, 0x15169, 1, false, 100, 0, 0});
@@ -6851,6 +7044,66 @@ TEST(friend_items_match_the_hosts_enable_parents)
     CHECK(a.parents.empty());
 }
 
+TEST(friend_items_left_outside_arent_picked_up)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    LocalItem gun{0xFF001680, 0xCE569, 1, true, 100, 0, 0, true};
+    items.Look({}, true, 1000);
+    items.Look({gun}, true, 1500);
+    CHECK(items.Look({gun}, true, 2000).drops.size() == 1);
+    items.Heard({0xFF0016AC, 0xCE569, 1, true, 100, 0, 0}, 2100);
+    CHECK(items.Look({gun}, true, 2200).adopted.size() == 1);
+    // into a building: the first look there, then more
+    CHECK(items.Look({}, false, 8000).takes.empty());
+    CHECK(items.Look({}, true, 8200).takes.empty());
+    CHECK(items.Look({}, true, 8700).takes.empty());
+    // back out: still the host's, neither dropped again nor taken away
+    items.Heard({0xFF0016AC, 0xCE569, 1, true, 100, 0, 0}, 20000);
+    auto a = items.Look({gun}, false, 20000);
+    CHECK(a.drops.empty() && a.takes.empty() && a.make.empty() && a.remove.empty());
+    a = items.Look({gun}, true, 20500);
+    CHECK(a.drops.empty() && a.takes.empty() && a.make.empty() && a.remove.empty());
+    // and really picked up
+    a = items.Look({}, true, 21000);
+    CHECK(a.takes.size() == 1 && a.takes[0].ref == 0xFF0016AC);
+}
+
+TEST(friend_items_moved_far_from_the_host_are_told)
+{
+    using coop::LocalItem;
+    for (bool heardBefore : {false, true})
+    {
+        coop::FriendItems items;
+        LocalItem crate{0x10752E, 0x10A1F6, 1, true, 100, 0, 0, true};
+        crate.movable = true;
+        if (heardBefore)
+            items.Heard({0x10752E, 0x10A1F6, 1, true, 100, 0, 0}, 1000);
+        items.Look({crate}, true, 1000);
+        // the host is far away and says nothing about it any more
+        crate.nearMe = false;
+        crate.x = 130;
+        CHECK(items.Look({crate}, true, 20000).moved.empty());
+        crate.nearMe = true;
+        crate.held = true;
+        crate.x = 200;
+        auto a = items.Look({crate}, true, 20500);
+        CHECK(a.moved.size() == 1 && a.moved[0].ref == 0x10752E && a.moved[0].held);
+        crate.held = false;
+        crate.x = 300;
+        a = items.Look({crate}, true, 21000);
+        CHECK(a.moved.size() == 1 && a.moved[0].x == 300 && !a.moved[0].held);
+        crate.x = 320;   // still falling
+        a = items.Look({crate}, true, 21200);
+        CHECK(a.moved.size() == 1 && a.moved[0].x == 320);
+        CHECK(items.Look({crate}, true, 40000).moved.empty());
+        CHECK(items.Look({crate}, true, 40500).moved.empty());
+        crate.x = 350;   // walked into
+        a = items.Look({crate}, true, 41000);
+        CHECK(a.moved.size() == 1 && a.moved[0].x == 350 && !a.moved[0].held);
+    }
+}
+
 TEST(friend_items_dont_bring_back_what_the_host_just_took)
 {
     using coop::LocalItem;
@@ -7532,6 +7785,20 @@ TEST(far_cells_stay_out_of_the_cell_buffer)
     int* full[3] = {&a, &b, &c};
     CHECK(coop::TakeOutOfList(full, 3, &c) && full[2] == nullptr && full[1] == &b);
     CHECK(!coop::TakeOutOfList<int*>(nullptr, 3, &a) && !coop::TakeOutOfList(full, 3, static_cast<int*>(nullptr)));
+    auto keep = [&](int* i) { return i == &a || i == &b; };
+    int* grid[4] = {&a, &c, &b, nullptr};
+    CHECK(coop::UnloadBeforeAdding(grid, 4, keep) == -1);
+    grid[3] = &c;
+    CHECK(coop::UnloadBeforeAdding(grid, 4, keep) == -1);
+    int* last[4] = {&c, &c, &b, &a};
+    CHECK(coop::UnloadBeforeAdding(last, 4, keep) == 1);
+    int* all[2] = {&a, &b};
+    CHECK(coop::UnloadBeforeAdding(all, 2, keep) == -1);
+    CHECK(coop::UnloadBeforeAdding<int*>(nullptr, 4, keep) == -1);
+    int* front[] = {&a, &b, nullptr};
+    CHECK(coop::PutInFront(front, 3, &c) == nullptr && front[0] == &c && front[1] == &a && front[2] == &b);
+    CHECK(coop::PutInFront(front, 3, &b) == nullptr && front[0] == &b && front[1] == &c && front[2] == &a);
+    CHECK(coop::PutInFront(front, 3, &d) == &a && front[0] == &d && front[2] == &c);
 }
 
 TEST(a_downed_player_gets_no_death_playback)
@@ -7739,6 +8006,7 @@ TEST(items_carry_their_place_and_copies_stay_in_it)
 
     items.Made(0xFF001202, 0xFF000402);
     coop::LocalItem dropped{0xFF000410, 0x4240, 3, true, 7, 8, 9, true};
+    items.Look({dropped});
     a = items.Look({dropped});
     CHECK(a.drops.size() == 1 && a.drops[0].space == outside && a.drops[0].count == 3);
 }

@@ -8,6 +8,8 @@
 
 #include "coop/far_area.h"
 
+class TESObjectCELL;
+
 namespace game
 {
     int FarCellState(int x, int y);
@@ -22,6 +24,7 @@ namespace game
     void LetGoOfFarCells();
     void UpdateFarArea(bool hosting, const std::vector<coop::FriendCell>& friends, uint32_t usedMb, uint32_t now);
     bool InFarCell(float x, float y);
+    std::vector<const TESObjectCELL*> FarOutdoorCells();
     uint32_t OutdoorWorldId();
     bool InRunPlace(uint32_t space, float x, float y);
 }

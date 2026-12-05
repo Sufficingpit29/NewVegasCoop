@@ -163,6 +163,7 @@ namespace game
         Script* g_disableControl = nullptr;
         Script* g_loadingScreen = nullptr;
         Script* g_aiState = nullptr;
+        Script* g_knockOver = nullptr;
         Script* g_print = nullptr;
         Script* g_openState = nullptr;
         Script* g_setOpen = nullptr;
@@ -1990,6 +1991,11 @@ namespace game
             "Begin Function {}\n"
             "  set rItem to GetPlayerGrabbedRef\n"
             "  SetFunctionValue rItem\n"
+            "End\n");
+        g_knockOver = Compile("knock over",
+            "ref rWho\n"
+            "Begin Function {rWho}\n"
+            "  PushActorAway rWho 1\n"
             "End\n");
         g_disable = Compile("disable",
             "Begin Function {}\n"

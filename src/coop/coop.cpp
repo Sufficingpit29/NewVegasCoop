@@ -665,6 +665,42 @@ namespace coop
             return;
         }
 
+        if (type == MsgType::NpcLimbs)
+        {
+            net::NpcLimbs l;
+            if (!player.joined || !Decode(r, l))
+                return;
+            if (m_limbReports.size() < 64)
+                m_limbReports.push_back(l);
+            return;
+        }
+
+        if (type == MsgType::NpcPose)
+        {
+            net::NpcPose p;
+            if (!player.joined || !Decode(r, p))
+                return;
+            auto same = std::find_if(m_npcPoses.begin(), m_npcPoses.end(), [&](const net::NpcPose& q) { return q.ref == p.ref; });
+            if (same != m_npcPoses.end())
+                *same = p;
+            else if (m_npcPoses.size() < 64)
+                m_npcPoses.push_back(p);
+            SendToJoined(Encode(p), false, peer);
+            return;
+        }
+
+        if (type == MsgType::ItemGrab)
+        {
+            net::ItemGrab g;
+            if (!player.joined || !Decode(r, g))
+                return;
+            g.player = player.id;
+            if (m_grabsByOthers.size() < 32)
+                m_grabsByOthers.push_back(g.ref);
+            SendToJoined(Encode(g), true, peer);
+            return;
+        }
+
         if (type == MsgType::PartyPerks)
         {
             net::PartyPerks m;
@@ -787,24 +823,27 @@ namespace coop
                 if (!WithinLimit(player.itemMovesSince, player.itemMoves, kMaxItemMovesPerSecond))
                     return;
                 auto ours = m_sentItems.find(move.ref);
-                if (ours == m_sentItems.end() || !ours->second.present)
+                // one that lies too far from us to be listed: the game code checks it
+                bool unlisted = ours == m_sentItems.end() && !IsMadeWhilePlaying(move.ref);
+                if (!unlisted && (ours == m_sentItems.end() || !ours->second.present))
                     continue;
-                if (ours->second.held)
+                if (!unlisted && ours->second.held)
                 {
                     LOG_DEBUG("Items: %s moved %08X, but our player carries it (ours wins)", player.name.c_str(),
                         move.ref);
                     continue;
                 }
-                float dx = move.x - ours->second.x, dy = move.y - ours->second.y, dz = move.z - ours->second.z;
-                if (dx * dx + dy * dy + dz * dz > kMaxItemMoveReach * kMaxItemMoveReach ||
-                    m_itemMoves.size() >= kMaxQueuedItemMoves)
+                if (!unlisted && std::hypot(move.x - ours->second.x, move.y - ours->second.y, move.z - ours->second.z) >
+                        kMaxItemMoveReach)
+                    continue;
+                if (m_itemMoves.size() >= kMaxQueuedItemMoves)
                     continue;
                 auto same = std::find_if(m_itemMoves.begin(), m_itemMoves.end(),
                     [&](const ItemMoveFrom& f) { return f.move.ref == move.ref; });
                 if (same != m_itemMoves.end())
-                    *same = {player.id, move};
+                    *same = {player.id, move, unlisted};
                 else
-                    m_itemMoves.push_back({player.id, move});
+                    m_itemMoves.push_back({player.id, move, unlisted});
             }
             return;
         }
@@ -1420,6 +1459,24 @@ namespace coop
             net::PartyPerks m;
             if (Decode(r, m) && m.player != m_myId)
                 HeardPartyPerks(m.player, m.perks);
+        }
+        else if (type == MsgType::NpcPose)
+        {
+            net::NpcPose p;
+            if (Decode(r, p))
+            {
+                auto same = std::find_if(m_npcPoses.begin(), m_npcPoses.end(), [&](const net::NpcPose& q) { return q.ref == p.ref; });
+                if (same != m_npcPoses.end())
+                    *same = std::move(p);
+                else if (m_npcPoses.size() < 64)
+                    m_npcPoses.push_back(std::move(p));
+            }
+        }
+        else if (type == MsgType::ItemGrab)
+        {
+            net::ItemGrab g;
+            if (Decode(r, g) && g.player != m_myId && m_grabsByOthers.size() < 32)
+                m_grabsByOthers.push_back(g.ref);
         }
         else if (type == MsgType::PlayerModAnims)
         {
@@ -2853,8 +2910,10 @@ namespace coop
                 npc.stateTime = m.timeMs;
                 npc.dead = (n.flags & kNpcDead) != 0;
                 npc.limbs = n.limbs;
+                npc.exploded = n.exploded;
                 npc.pile = n.pile;
                 npc.down = (n.flags & kNpcDown) != 0;
+                npc.knocked = (n.flags & kNpcKnocked) != 0;
                 npc.sitting = (n.flags & kNpcSitting) != 0;
                 npc.health = n.health;
                 npc.maxHealth = n.maxHealth;
@@ -2971,6 +3030,35 @@ namespace coop
         }
     }
 
+    void Coop::SendNpcPose(const net::NpcPose& pose, bool last)
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Host)
+            SendToJoined(Encode(pose), last);
+        else
+            m_net->Send(1, Encode(pose), last);
+    }
+
+    void Coop::SendNpcLimbs(const net::NpcLimbs& l) const
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Friend)
+            m_net->Send(1, Encode(l), true);
+    }
+
+    void Coop::SendItemGrab(uint32_t hostRef)
+    {
+        if (!InGame() || !hostRef)
+            return;
+        net::ItemGrab g{m_myId, hostRef};
+        if (m_role == Role::Host)
+            SendToJoined(Encode(g), true);
+        else
+            m_net->Send(1, Encode(g), true);
+    }
+
     void Coop::ContainerChangeDone(uint8_t playerId, uint32_t ref, uint32_t seq, const ItemCount& refund)
     {
         auto peer = std::find_if(m_players.begin(), m_players.end(),
@@ -3037,11 +3125,12 @@ namespace coop
         }
     }
 
-    void Coop::SetWorldItems(const std::vector<ItemState>& items)
+    void Coop::SetWorldItems(const std::vector<ItemState>& items, const std::set<uint32_t>& outOfSight)
     {
         if (m_role == Role::Host)
         {
             m_myItems = items;
+            m_itemsOutOfSight.insert(outOfSight.begin(), outOfSight.end());
             m_itemsNew = true;
         }
     }
@@ -3087,13 +3176,14 @@ namespace coop
                 now_[it.ref] = sent->second;
         }
         for (const auto& [ref, it] : m_sentItems)
-            if (now_.find(ref) == now_.end() && IsMadeWhilePlaying(ref) && it.present)
+            if (now_.find(ref) == now_.end() && IsMadeWhilePlaying(ref) && it.present && !m_itemsOutOfSight.count(ref))
             {
                 ItemState gone = it;
                 gone.present = false;
                 add(gone);
             }
         flush();
+        m_itemsOutOfSight.clear();
         m_sentItems = std::move(now_);
     }
 

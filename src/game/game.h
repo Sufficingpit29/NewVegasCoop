@@ -36,6 +36,9 @@ namespace game
     bool GetPose(const TESObjectREFR* ref, coop::Pose& out);
 
     uint8_t StanceFlags(TESObjectREFR* ref);
+    void LetGoOfGrab();
+    int KnockedState(TESObjectREFR* ref);
+    void KnockOver(TESObjectREFR* ref);
     void Stance(TESObjectREFR* ref, uint8_t& flags, int& sitting);
     std::vector<uint32_t> PlayerGear();
     std::vector<uint32_t> Gear(TESObjectREFR* ref, bool armourOnly);
@@ -77,6 +80,7 @@ namespace game
     std::vector<ObjectChange> TakeObjectChanges();
     bool IsDestroyed(const TESObjectREFR* ref);
     void SetDestroyedFlag(TESObjectREFR* ref, bool destroyed);
+    void ApplyPendingWeaponMods();
     bool PlayObjectGroup(TESObjectREFR* ref, uint16_t group, bool init);
     const char* PlayableGroupName(uint16_t group);
     const void* Model(TESObjectREFR* ref);
@@ -214,6 +218,11 @@ namespace game
     void KillPlain(TESObjectREFR* ref);
     bool AiThreadsRunning();
     uint16_t LimbsGone(TESObjectREFR* ref);
+    bool CutLimb(TESObjectREFR* actor, int limb, bool explode = false);
+    bool CutRecently(const TESObjectREFR* actor, uint32_t ms);
+    uint16_t ExplodedLimbs(TESObjectREFR* ref);
+    uint16_t GoneLimbsMask(TESObjectREFR* ref);
+    const char* LimbNode(TESObjectREFR* actor, int limb);
     void SetMaxHealth(TESObjectREFR* ref, float health);
     std::vector<TESObjectREFR*> MapMarkers();
     bool CanTravelTo(const TESObjectREFR* marker);
@@ -523,6 +532,7 @@ namespace game
 
     void ItemsNear(std::vector<TESObjectREFR*>& out, float range, bool alsoFarInteriors = false);
     void MovablesNear(std::vector<TESObjectREFR*>& out, float range, bool alsoFarInteriors = false);
+    bool CanLieLoose(const TESObjectREFR* ref);
     bool Get3DPosition(TESObjectREFR* ref, float& x, float& y, float& z);
     struct WorldItem
     {
@@ -539,7 +549,7 @@ namespace game
     struct Condition { uint8_t health = net::kNoCondition; uint8_t mods = 0; };
     Condition ItemCondition(TESObjectREFR* ref);
     TESObjectREFR* PlaceItem(uint32_t base, int count, float x, float y, float z, uint8_t health = net::kNoCondition,
-        uint8_t mods = 0);
+        uint8_t mods = 0, uint32_t space = 0);
     void MoveItem(TESObjectREFR* ref, float x, float y, float z, float rx, float ry, float rz);
     uint32_t GrabbedItem();
     void RemoveWorldItem(TESObjectREFR* ref);

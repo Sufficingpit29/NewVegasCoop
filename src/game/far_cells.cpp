@@ -104,14 +104,44 @@ namespace game
             return size <= 1024 && coop::TakeOutOfList(buffer, size, cell);
         }
 
-        bool InGrid(void* cell);
+        void Unload(void* cell)
+        {
+            reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kDataHandlerDeleteCell)(
+                *reinterpret_cast<void**>(addr::kDataHandler), cell);
+        }
+
+        // the game unloads the last cell in its buffer to make room. While we're indoors that can be one its grid still
+        // points to
+        void AddToBuffer(void* cell)
+        {
+            void** buffer = Field<void**>(Tes(), layout::kTesExteriorBuffer);
+            unsigned size = *reinterpret_cast<const unsigned*>(addr::kSettingExteriorCellBuffer + addr::kSettingValue);
+            int i = size <= 1024 ? coop::UnloadBeforeAdding(buffer, size,
+                [&](void* c) { return c == cell || InGrid(c) || StateOf(c) >= 5; }) : -1;
+            if (i >= 0)
+            {
+                void* out = buffer[i];
+                TakeOutOfBuffer(out);
+                Unload(out);
+                LOG_DEBUG("Far cells: unloaded a cell to keep the player's grid cells in the buffer");
+            }
+            // the game puts a detached cell behind the grid's slots. One its grid still points to is attached again when we
+            // go outside, and would then be unloaded while in use
+            if (buffer && size <= 1024 && InGrid(cell))
+            {
+                if (void* last = coop::PutInFront(buffer, size, cell))
+                    Unload(last);
+                return;
+            }
+            reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kTesAddCellToBuffer)(Tes(), cell);
+        }
 
         void LetGo(std::pair<int, int> at, Ours o, bool slotFill = false)
         {
             int state = StateOf(o.cell);
             if (!slotFill && state == 6 && WorldSpace() && o.world == WorldSpace() && InGrid(o.cell))
             {
-                reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kTesAddCellToBuffer)(Tes(), o.cell);
+                AddToBuffer(o.cell);
                 LOG_INFO("Far cells: cell %d, %d is one of the player's grid cells now: handed to the grid, still "
                     "attached", at.first, at.second);
                 g_ours.erase(at);
@@ -120,10 +150,9 @@ namespace game
             if (state == 6 || state == 5)
                 reinterpret_cast<void(__thiscall*)(void*, bool)>(layout::kCellDetach)(o.cell, true);
             if (o.world == OutdoorWorld() || InGrid(o.cell))
-                reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kTesAddCellToBuffer)(Tes(), o.cell);
+                AddToBuffer(o.cell);
             else
-                reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kDataHandlerDeleteCell)(
-                    *reinterpret_cast<void**>(addr::kDataHandler), o.cell);
+                Unload(o.cell);
             LOG_INFO("Far cells: cell %d, %d let go (state %d)", at.first, at.second, StateOf(o.cell));
             g_ours.erase(at);
         }
@@ -373,6 +402,14 @@ namespace game
     }
 
     bool InFarCell(float x, float y) { return g_ours.count({CellOf(x), CellOf(y)}) != 0; }
+
+    std::vector<const TESObjectCELL*> FarOutdoorCells()
+    {
+        std::vector<const TESObjectCELL*> cells;
+        for (const auto& [at, o] : g_ours)
+            cells.push_back(static_cast<const TESObjectCELL*>(o.cell));
+        return cells;
+    }
 
     uint32_t OutdoorWorldId()
     {
