@@ -32,6 +32,10 @@ namespace
         "; 1: when hosting, the area around a friend far from you is loaded and run too, so its NPCs are the same for\r\n"
         "; both of you (0: they're held still in the friend's game until you come near)\r\n"
         "FarCells=1\r\n"
+        "; 1: the other players' custom map markers show on your Pip-Boy map (yours is shared either way)\r\n"
+        "ShowFriendsMarkers=1\r\n"
+        "; 1: karma the other players earn counts for you too (0: each their own; XP is shared either way)\r\n"
+        "SharedKarma=0\r\n"
         "; Developer-only: 1 lets tools on this PC, for this Windows user only, run console commands in the game\r\n"
         "LabChannel=0\r\n"
         "; How much NVCoop.log holds: debug (everything, the default), info or warn (smaller logs; errors always)\r\n"
@@ -120,6 +124,7 @@ void Config::LoadPlayer(const std::string& path)
         Write(path, "bShowAddress", showAddress);
         Write(path, "bFarAreas", farAreas);
         Write(path, "bPlayersCollide", playersCollide);
+        Write(path, "bSharedKarma", sharedKarma);
         WriteSwitches(path);
     }
     auto flag = [&](const char* key, bool now) {
@@ -201,6 +206,8 @@ void Config::LoadPlayer(const std::string& path)
         travelMode = 0;
     travelKey = number("iTravelKey", travelKey, 1, 255);
     travelSeconds = number("iTravelSeconds", travelSeconds, 5, 60);
+    companionsPerPlayer = flag("bCompanionsPerPlayer", companionsPerPlayer);
+    sharedKarma = flag("bSharedKarma", sharedKarma);
     if (fieldOfView && fieldOfView < 60)
         fieldOfView = 60;
 }
@@ -292,6 +299,8 @@ Config Config::Load(const std::string& iniPath)
     c.chatKey = Number(Read(iniPath, "ChatKey", "21"), 1, 255, 21);
     c.labChannel = Read(iniPath, "LabChannel", "0") == "1";
     c.faceTone = Read(iniPath, "FaceTone", "1") != "0";
+    c.sharedKarma = Read(iniPath, "SharedKarma", "0") == "1";
+    c.showFriendsMarkers = Read(iniPath, "ShowFriendsMarkers", "1") == "1";
     {
         std::string level = Read(iniPath, "LogLevel", "debug");
         Log::SetLevel(level == "info" ? LogLevel::Info : level == "warn" ? LogLevel::Warn : LogLevel::Debug);

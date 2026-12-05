@@ -216,6 +216,8 @@ namespace game
     extern Script* g_inDialogue;
     extern Script* g_closeMenu;
     extern Script* g_barter;
+    extern Script* g_getDifficulty;
+    extern Script* g_setDifficulty;
     extern Script* g_greet;
     extern Script* g_xp;
     extern Script* g_karma;
@@ -294,6 +296,7 @@ namespace game
     extern Script* g_auxPlayersAdd;
     extern Script* g_isWaiting;
     extern Script* g_setWaiting;
+    extern Script* g_waitLeaveDay;
     extern Script* g_followPackage;
     extern Script* g_givePackage;
     extern Script* g_dropPackage;

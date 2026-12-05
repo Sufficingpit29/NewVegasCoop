@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <map>
+
 #include "coop/coop.h"
 #include "coop/greetings.h"
 #include "coop/talk_log.h"
@@ -25,6 +27,8 @@ namespace game
         uint32_t TakeCompanionAsk() { uint32_t r = m_companionAsk; m_companionAsk = 0; return r; }
         void AllowTalk(uint32_t hostRef, uint32_t until) { m_talkAllowed = hostRef; m_talkAllowedUntil = until; }
         void SetLeaving(bool leaving) { m_leaving = leaving; }
+        void SetCompanionsPerPlayer(bool on) { m_companionsPerPlayer = on; }
+        std::map<std::string, std::pair<int, int>>& FriendSlots() { return m_friendSlots; }
         struct TalkLogSettings
         {
             bool on = true;
@@ -49,8 +53,10 @@ namespace game
         void Line(void* info, uint32_t onEnd, TESObjectREFR* speaker);
 
     private:
+        bool m_companionsPerPlayer = false;
         bool m_busyHooked = false;
         uint32_t m_serviceNpc = 0;
+        std::map<std::string, std::pair<int, int>> m_friendSlots;
         void RunForFriend(uint8_t player, const net::DialogueLine& line);
         void Subtitles(bool talking, TESObjectREFR* partner, uint32_t now);
         uint32_t HostRef(TESObjectREFR* ref) const;

@@ -67,8 +67,11 @@ add_library(NVCoop SHARED
     src/dev/second_copy.cpp
     src/game/ragdoll.cpp
     src/game/body_sync.cpp
+    src/game/notes.cpp
+    src/game/markers.cpp
     src/game/path_avoid_fix.cpp
     src/game/havok_clip_fix.cpp
+    src/game/trade.cpp
     src/dev/dump_game.cpp
     src/dev/commands.cpp
     src/dev/reg_watch.cpp

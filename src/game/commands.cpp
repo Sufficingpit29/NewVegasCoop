@@ -354,6 +354,20 @@ namespace game
                 return w.original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
                     opcodeOffsetPtr);
             }
+            if ((g_mirroring || g_screenFromHost) && w.kind == Kind::AddPerk && thisObj && thisObj == Player())
+            {
+                constexpr uint32_t kCompanionSuitePerk = 0x0015C571;
+                UInt32 offset = *opcodeOffsetPtr;
+                TESForm* perk = nullptr;
+                UInt32 rank = 0;
+                if (g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &perk, &rank) &&
+                    perk && perk->refID == kCompanionSuitePerk)
+                {
+                    LOG_INFO("Perks: Companion Suite (companions only) was being added to our player: refused");
+                    *result = 0;
+                    return true;
+                }
+            }
             coop::UseCommandFacts facts;
             facts.replaying = g_holdPlayerEffects != 0;
             facts.onOurPlayer = !w.popup && thisObj && thisObj == Player();
@@ -1167,6 +1181,7 @@ namespace game
         int g_scriptActivating = 0;
         std::vector<uint32_t> g_activations;
         constexpr size_t kMaxPendingActivations = 16;
+        std::vector<uint32_t> g_standInUses;
         Cmd_Execute g_activateOriginal = nullptr;
         Cmd_Execute g_moveToOriginal = nullptr;
         Script* g_activateAs = nullptr;
@@ -1237,6 +1252,12 @@ namespace game
             auto* ref = args ? static_cast<TESObjectREFR*>(args[0]) : nullptr;
             auto* who = args ? static_cast<TESObjectREFR*>(args[1]) : nullptr;
             NoteDoorUse(ref, who);
+            if (ref && who && who == Player() && IsStandIn(ref) && !g_holdPlayerEffects)
+            {
+                if (g_standInUses.size() < kMaxPendingActivations)
+                    g_standInUses.push_back(ref->refID);
+                return;
+            }
             if (!g_keepActivations || g_scriptActivating || g_holdPlayerEffects || !ref || !who || who != Player() ||
                 (ref->refID >> 24) == 0xFF || !(IsActivator(ref) || ScriptedContainerOrDoor(ref)) ||
                 LockedAgainstPlayer(ref))
@@ -1631,6 +1652,11 @@ namespace game
             return CompleteQuest(c.quest);
         }
         return false;
+    }
+
+    std::vector<uint32_t> TakeStandInUses()
+    {
+        return std::move(g_standInUses);
     }
 
     std::vector<uint32_t> TakeActivations()

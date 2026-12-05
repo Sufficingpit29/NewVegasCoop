@@ -39,7 +39,7 @@ namespace game
             if (have == want)
                 return;
             ChangeItem(player, item, want - have);
-            LOG_INFO("Quest items: %08X %d -> %d (%s)", item, have, want, why);
+            LOG_INFO("Quest items: %s (%08X) %d -> %d (%s)", ItemName(item).c_str(), item, have, want, why);
         }
     }
 
@@ -108,7 +108,7 @@ namespace game
             {
                 got.items.emplace_back(item, static_cast<uint16_t>(n > 0xFFFF ? 0xFFFF : n));
                 m_ownUntil[item] = now + kOwnHoldMs;
-                LOG_INFO("Quest items: our player got %08X (%d); sent to the host", item, n);
+                LOG_INFO("Quest items: our player got %s (%08X, %d); sent to the host", ItemName(item).c_str(), item, n);
             }
         }
         if (!got.items.empty())
