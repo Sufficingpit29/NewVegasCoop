@@ -326,11 +326,28 @@ namespace game
         std::vector<Item> before, after;
         bool counted = Contents(Player(), before);
         int32_t xp = PlayerXp(), karma = PlayerKarma();
+        int ourHumanoid = 0, ourCreature = 0;
+        bool swapSlots = m_companionsPerPlayer && FollowerSlots(ourHumanoid, ourCreature);
+        if (swapSlots)
+        {
+            const auto& theirs = m_friendSlots[m_coop->NameOf(player)];
+            SetFollowerSlots(theirs.first, theirs.second);
+        }
         m_replaying = true;
         ReplayingOthersLine(true);
         RunOriginal(info, line.onEnd ? 1 : 0, speaker);
         ReplayingOthersLine(false);
         m_replaying = false;
+        if (swapSlots)
+        {
+            auto& theirs = m_friendSlots[m_coop->NameOf(player)];
+            std::pair<int, int> was = theirs;
+            if (FollowerSlots(theirs.first, theirs.second) && theirs != was)
+                LOG_INFO("Companions: %s's party now has %s humanoid and %s creature companion (ours kept: %d, %d)",
+                    m_coop->NameOf(player).c_str(), theirs.first ? "a" : "no", theirs.second ? "a" : "no",
+                    ourHumanoid, ourCreature);
+            SetFollowerSlots(ourHumanoid, ourCreature);
+        }
         ++m_linesRun;
         int putBack = 0;
         if (counted && Contents(Player(), after))

@@ -101,11 +101,15 @@ namespace net
         Greet = 82,
         Ping = 83,
         SplitZones = 84,
+        NoteShare = 100,
+        TradeGive = 101,
+        MarkerShare = 102,
         ItemGrab = 103,
         NpcPose = 104,
         NpcLimbs = 105,
         RefVars = 107,
         GlobalStates = 108,
+        Difficulty = 109,
         NpcSeat = 111,
         RefOwner = 112,
         WorldCommand = 113,
@@ -1002,6 +1006,37 @@ namespace net
     bool Decode(Reader& r, ModFileAsk& m);
     Bytes Encode(const ModPiece& m);
     bool Decode(Reader& r, ModPiece& m);
+    constexpr size_t kMaxNotesPerMessage = 64;
+    struct SharedNotes
+    {
+        uint8_t player = 0;
+        std::vector<uint32_t> notes;
+    };
+    Bytes Encode(const SharedNotes& m);
+    bool Decode(Reader& r, SharedNotes& m);
+    constexpr size_t kMaxTradeKinds = 64;
+    struct TradeGive
+    {
+        uint8_t from = 0;
+        uint8_t to = 0;
+        bool returned = false;
+        std::vector<ItemCount> items;
+    };
+    Bytes Encode(const TradeGive& m);
+    bool Decode(Reader& r, TradeGive& m);
+    struct MapMarker
+    {
+        uint8_t player = 0;
+        bool placed = false;
+        uint32_t space = 0;
+        float x = 0, y = 0, z = 0;
+        bool SamePlace(const MapMarker& o) const
+        {
+            return placed == o.placed && (!placed || (space == o.space && x == o.x && y == o.y && z == o.z));
+        }
+    };
+    Bytes Encode(const MapMarker& m);
+    bool Decode(Reader& r, MapMarker& m);
     struct ItemGrab
     {
         uint8_t player = 0;
@@ -1047,6 +1082,12 @@ namespace net
     };
     Bytes Encode(const GlobalStates& m);
     bool Decode(Reader& r, GlobalStates& m);
+    struct Difficulty
+    {
+        uint8_t level = 2;
+    };
+    Bytes Encode(const Difficulty& m);
+    bool Decode(Reader& r, Difficulty& m);
     struct PlayerLeaving
     {
         uint8_t player = 0;

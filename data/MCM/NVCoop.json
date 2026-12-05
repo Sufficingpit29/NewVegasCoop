@@ -443,6 +443,18 @@
 					]
 				},
 				"3": {
+					"title": "Shared Karma",
+					"type": 5,
+					"enable": 1,
+					"mouse": "Karma another player earns or loses counts for you too. Off (default): each player keeps their own",
+					"vars": [
+						{
+							"configINI": "Settings:bSharedKarma",
+							"default": 0
+						}
+					]
+				},
+				"4": {
 					"title": "Areas Around Far Friends",
 					"type": 5,
 					"enable": 1,
@@ -454,7 +466,19 @@
 						}
 					]
 				},
-				"4": {
+				"5": {
+					"title": "Companions Per Player",
+					"type": 5,
+					"enable": 1,
+					"mouse": "Each player can have their own companions (one humanoid and one creature each). Off: one of each for the whole group, as in the base game",
+					"vars": [
+						{
+							"configINI": "Settings:bCompanionsPerPlayer",
+							"default": 0
+						}
+					]
+				},
+				"6": {
 					"title": "Players Collide",
 					"type": 5,
 					"enable": 1,

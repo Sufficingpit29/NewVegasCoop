@@ -79,9 +79,12 @@ namespace game
     std::vector<uint32_t> Followers();
     bool IsTeammate(TESObjectREFR* ref);
     std::vector<uint32_t> Teammates();
+    void SetCoopStateForMods(int role, const std::vector<TESObjectREFR*>& players);
+    bool FollowerSlots(int& humanoid, int& creature);
     void SetPersistent(TESObjectREFR* ref, bool on);
     std::vector<uint32_t> ScriptedObjectsIn(uint32_t space, size_t max);
     bool IsDeleted(const TESObjectREFR* ref);
+    void SetFollowerSlots(int humanoid, int creature);
     bool IsWaiting(TESObjectREFR* ref);
     void SetWaiting(TESObjectREFR* ref, bool waiting);
     TESForm* FollowPackage(TESObjectREFR* target);
@@ -123,6 +126,7 @@ namespace game
     const char* PlayableGroupName(uint16_t group);
     bool IsThirdPerson();
     bool HasInventoryChanges(TESObjectREFR* ref);
+    bool MakeAnimalsFriendly();
     void StockContainer(TESObjectREFR* ref);
     void SetFirstPerson(bool first);
     const void* Model(TESObjectREFR* ref);
@@ -135,6 +139,7 @@ namespace game
     bool WatchActivations();
     void KeepActivations(bool on);
     std::vector<uint32_t> TakeActivations();
+    std::vector<uint32_t> TakeStandInUses();
     bool UsedLikeActivator(const TESObjectREFR* ref);
     uint32_t TakeDoorTrip();
     uintptr_t CommandCode(const char* name);
@@ -484,6 +489,9 @@ namespace game
     void ChangeItem(TESObjectREFR* ref, uint32_t itemId, int32_t delta);
     void ChangeItem(TESObjectREFR* ref, const net::ItemCount& kind);
     void Activate(TESObjectREFR* ref);
+    TESObjectREFR* TradeBox(const char* title);
+    bool IsTradeBox(uint32_t ref);
+    std::string ItemName(uint32_t formId);
     void RefreshItemList();
     void UpdateInventoryGate(uint32_t now);
     bool InventoryBusy(TESObjectREFR* ref);
@@ -530,6 +538,8 @@ namespace game
     void WriteReputation(uint32_t form, float fame, float infamy);
     void ChangeReputation(uint32_t form, float fame, float infamy);
     void CloseMenu();
+    int GameDifficulty();
+    void SetGameDifficulty(int level);
     void PutAway(TESObjectREFR* actor);
     void RefreshItemMenus();
     bool IsMerchant(TESObjectREFR* ref);

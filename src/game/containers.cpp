@@ -18,6 +18,7 @@ namespace game
     namespace
     {
         constexpr uint32_t kLookMs = 250;
+        constexpr uint32_t kCapsId = 0x0000000F;
         constexpr uint32_t kMatchAfterCloseMs = 5000;
         constexpr int kBodiesALook = 3;
         constexpr int kBodyReadsALook = 8;
@@ -132,7 +133,8 @@ namespace game
                 m_closedHeld = 0;
             if (openRef != m_openRef)
             {
-                if (TESObjectREFR* was = m_openRef ? LookupRef(m_openRef) : nullptr; was && IsLootable(was))
+                if (TESObjectREFR* was = m_openRef ? LookupRef(m_openRef) : nullptr; was && IsLootable(was) &&
+                    !IsTradeBox(m_openRef))
                 {
                     std::vector<net::ItemCount> items;
                     if (Read(was, items, m_readMs))
@@ -261,6 +263,49 @@ namespace game
                 want.count < 0 ? "took" : "put", want.count < 0 ? -want.count : want.count, want.item,
                 want.count < 0 ? "from" : "into", c.change.ref, refund.count ? " (some given back)" : "");
             coop.ContainerChangeDone(c.playerId, c.change.ref, c.change.seq, refund);
+            if (!c.change.seq)
+                continue;
+            Buy& b = m_buys[{c.playerId, c.change.ref}];
+            b.at = GetTickCount();
+            b.seq = c.change.seq;
+            if (want.count < 0 && want.item != kCapsId)
+            {
+                b.taken += -want.count;
+                b.refused += -refund.count;
+            }
+            else if (want.count > 0 && want.item == kCapsId && ok)
+            {
+                b.capsIn += want.count;
+                b.caps = want;
+            }
+        }
+        for (auto it = m_buys.begin(); it != m_buys.end();)
+        {
+            Buy& b = it->second;
+            if (GetTickCount() - b.at > 3000)
+            {
+                it = m_buys.erase(it);
+                continue;
+            }
+            if (b.refused <= 0 || b.capsIn <= 0 || b.taken <= 0)
+            {
+                ++it;
+                continue;
+            }
+            int32_t back = static_cast<int32_t>(static_cast<int64_t>(b.capsIn) * b.refused / b.taken) - b.capsBack;
+            TESObjectREFR* chest = LookupRef(it->first.second);
+            if (back > 0 && chest)
+            {
+                net::ItemCount caps = b.caps;
+                caps.count = -back;
+                ChangeItemNow(chest, caps);
+                caps.count = back;
+                coop.ContainerChangeDone(it->first.first, it->first.second, b.seq, caps);
+                LOG_INFO("Containers: %s's purchase lost the race for %d of %d items; %d caps given back",
+                    coop.NameOf(it->first.first).c_str(), b.refused, b.taken, back);
+                b.capsBack += back;
+            }
+            ++it;
         }
         for (uint32_t id : bodies)
         {

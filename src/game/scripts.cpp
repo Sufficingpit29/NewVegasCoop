@@ -184,6 +184,8 @@ namespace game
         Script* g_inDialogue = nullptr;
         Script* g_closeMenu = nullptr;
         Script* g_barter = nullptr;
+        Script* g_getDifficulty = nullptr;
+        Script* g_setDifficulty = nullptr;
         Script* g_greet = nullptr;
         Script* g_xp = nullptr;
         Script* g_karma = nullptr;
@@ -277,6 +279,7 @@ namespace game
         Script* g_auxPlayersAdd = nullptr;
         Script* g_isWaiting = nullptr;
         Script* g_setWaiting = nullptr;
+        Script* g_waitLeaveDay = nullptr;
         Script* g_followPackage = nullptr;
         Script* g_givePackage = nullptr;
         Script* g_dropPackage = nullptr;
@@ -2038,6 +2041,10 @@ namespace game
             "  endif\n"
             "  EVP\n"
             "End\n");
+        g_waitLeaveDay = Compile("wait leave day",
+            "Begin Function {}\n"
+            "  set VNPCFollowers.fFollowerWaitingLeaveDay to GameDaysPassed + FollowerWaitTime\n"
+            "End\n");
         g_followPackage = Compile("follow package",
             "ref rPack\n"
             "ref rTarget\n"
@@ -2314,6 +2321,17 @@ namespace game
         g_closeMenu = Compile("close menu",
             "Begin Function {}\n"
             "  CloseActiveMenu\n"
+            "End\n");
+        g_getDifficulty = Compile("get difficulty",
+            "int iLevel\n"
+            "Begin Function {}\n"
+            "  set iLevel to GetGameDifficulty\n"
+            "  SetFunctionValue iLevel\n"
+            "End\n");
+        g_setDifficulty = Compile("set difficulty",
+            "int iLevel\n"
+            "Begin Function {iLevel}\n"
+            "  SetGameDifficulty iLevel\n"
             "End\n");
         g_barter = Compile("barter",
             "Begin Function {}\n"

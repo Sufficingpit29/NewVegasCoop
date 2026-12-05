@@ -712,6 +712,56 @@ namespace net
         return r.AtEnd();
     }
 
+    Bytes Encode(const SharedNotes& m)
+    {
+        Writer w(MsgType::NoteShare);
+        size_t count = m.notes.size() < kMaxNotesPerMessage ? m.notes.size() : kMaxNotesPerMessage;
+        w.U8(m.player);
+        w.U8(static_cast<uint8_t>(count));
+        for (size_t i = 0; i < count; ++i)
+            w.U32(m.notes[i]);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, SharedNotes& m)
+    {
+        uint8_t count = 0;
+        if (!r.U8(m.player) || !r.U8(count) || count == 0 || count > kMaxNotesPerMessage)
+            return false;
+        m.notes.resize(count);
+        for (uint32_t& id : m.notes)
+            if (!r.U32(id) || !IsSharedRef(id))
+                return false;
+        return r.AtEnd();
+    }
+
+    Bytes Encode(const TradeGive& m)
+    {
+        Writer w(MsgType::TradeGive);
+        size_t count = m.items.size() < kMaxTradeKinds ? m.items.size() : kMaxTradeKinds;
+        w.U8(m.from);
+        w.U8(m.to);
+        w.U8(m.returned ? 1 : 0);
+        w.U8(static_cast<uint8_t>(count));
+        for (size_t i = 0; i < count; ++i)
+            WriteItem(w, m.items[i]);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, TradeGive& m)
+    {
+        uint8_t returned = 0, count = 0;
+        if (!r.U8(m.from) || !r.U8(m.to) || !r.U8(returned) || returned > 1 || !r.U8(count) || count == 0 ||
+            count > kMaxTradeKinds)
+            return false;
+        m.returned = returned != 0;
+        m.items.resize(count);
+        for (ItemCount& i : m.items)
+            if (!ReadItem(r, i, false) || IsMadeWhilePlaying(i.item))
+                return false;
+        return r.AtEnd();
+    }
+
     Bytes Encode(const NpcLimbs& m)
     {
         Writer w(MsgType::NpcLimbs);
@@ -972,6 +1022,18 @@ namespace net
             m.phase <= NpcSeat::kGettingUp && (m.seat != 0) == (m.phase != NpcSeat::kNone) && r.AtEnd();
     }
 
+    Bytes Encode(const Difficulty& m)
+    {
+        Writer w(MsgType::Difficulty);
+        w.U8(m.level);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, Difficulty& m)
+    {
+        return r.U8(m.level) && m.level <= 4 && r.AtEnd();
+    }
+
     Bytes Encode(const GlobalStates& m)
     {
         Writer w(MsgType::GlobalStates);
@@ -1039,6 +1101,38 @@ namespace net
     bool Decode(Reader& r, ItemGrab& m)
     {
         return r.U8(m.player) && r.U32(m.ref) && m.ref != 0 && r.AtEnd();
+    }
+
+    Bytes Encode(const MapMarker& m)
+    {
+        Writer w(MsgType::MarkerShare);
+        w.U8(m.player);
+        w.U8(m.placed ? 1 : 0);
+        if (m.placed)
+        {
+            w.U32(m.space);
+            w.F32(m.x);
+            w.F32(m.y);
+            w.F32(m.z);
+        }
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, MapMarker& m)
+    {
+        uint8_t placed = 0;
+        if (!r.U8(m.player) || !r.U8(placed) || placed > 1)
+            return false;
+        m.placed = placed != 0;
+        m.space = 0;
+        m.x = m.y = m.z = 0;
+        if (m.placed)
+        {
+            if (!r.U32(m.space) || !IsSharedRef(m.space) || IsMadeWhilePlaying(m.space) || !r.F32(m.x) ||
+                !r.F32(m.y) || !r.F32(m.z))
+                return false;
+        }
+        return r.AtEnd();
     }
 
     Bytes EncodeItemRefund(const ItemCount& m)

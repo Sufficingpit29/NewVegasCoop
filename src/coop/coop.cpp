@@ -86,6 +86,7 @@ namespace coop
         static_cast<SessionState&>(*this) = SessionState{};
         m_gearToSend = !m_myGear.empty();
         ++m_looksChanges;
+        ++m_markerChanges;
     }
 
     void Coop::ForgetMyPlace()
@@ -143,6 +144,8 @@ namespace coop
                     m_npcs.clear();
                     m_looks.clear();
                     ++m_looksChanges;
+                    m_markers.clear();
+                    ++m_markerChanges;
                     m_friendContainer.Reset();
                     m_friendBodies.Reset();
                 }
@@ -203,6 +206,16 @@ namespace coop
             net::PlayerLooks mine = m_myLooks;
             mine.player = m_myId;
             SendToOthers(Encode(mine));
+        }
+        if (InGame() && !m_myMarkerSent)
+        {
+            m_myMarkerSent = true;
+            net::MapMarker mine = m_myMarker;
+            mine.player = m_myId;
+            if (m_role == Role::Host)
+                SendToJoined(Encode(mine), true);
+            else
+                m_net->Send(1, Encode(mine));
         }
         if (InGame() && !m_myModAnimsSent)
         {
@@ -699,6 +712,19 @@ namespace coop
             return;
         }
 
+        if (type == MsgType::NoteShare)
+        {
+            net::SharedNotes m;
+            if (!player.joined || !Decode(r, m))
+                return;
+            m.player = player.id;
+            for (uint32_t id : m.notes)
+                if (m_notesKnown.insert(id).second && m_heardNotes.size() < 1024)
+                    m_heardNotes.push_back({id, m.player});
+            SendToJoined(Encode(m), true, peer);
+            return;
+        }
+
         if (type == MsgType::RefEnables)
         {
             std::vector<RefEnable> m;
@@ -742,6 +768,47 @@ namespace coop
             if (m_grabsByOthers.size() < 32)
                 m_grabsByOthers.push_back(g.ref);
             SendToJoined(Encode(g), true, peer);
+            return;
+        }
+
+        if (type == MsgType::MarkerShare)
+        {
+            net::MapMarker m;
+            if (!player.joined || !Decode(r, m))
+                return;
+            m.player = player.id;
+            auto old = m_markers.find(m.player);
+            if (old == m_markers.end() ? !m.placed : old->second.SamePlace(m))
+                return;
+            HeardMarker(m);
+            SendToJoined(Encode(m), true, peer);
+            return;
+        }
+
+        if (type == MsgType::TradeGive)
+        {
+            net::TradeGive m;
+            if (!player.joined || !Decode(r, m))
+                return;
+            m.from = player.id;
+            m.returned = false;
+            auto to = std::find_if(m_players.begin(), m_players.end(),
+                [&](const auto& p) { return p.second.joined && p.second.id == m.to && p.first != peer; });
+            if (m.to == m_myId && m_tradeGifts.size() < kMaxQueuedTradeGifts)
+                m_tradeGifts.push_back({m.from, false, std::move(m.items)});
+            else if (m.to != m_myId && to != m_players.end())
+            {
+                LOG_INFO("Trade: %s gave %s %zu kinds of items; passed on", player.name.c_str(),
+                    to->second.name.c_str(), m.items.size());
+                m_net->Send(to->first, Encode(m), true);
+            }
+            else
+            {
+                LOG_WARN("Trade: %s gave player %u %zu kinds of items, but they aren't here; given back",
+                    player.name.c_str(), m.to, m.items.size());
+                net::TradeGive back{m.to, m.from, true, std::move(m.items)};
+                m_net->Send(peer, Encode(back), true);
+            }
             return;
         }
 
@@ -1176,6 +1243,7 @@ namespace coop
             m_myAnimSent = m_myAnim.empty();
             m_myPartyPerksSent = m_myPartyPerks == 0;
             m_myModAnimsSent = m_myModAnims.empty();
+            m_myMarkerSent = !m_myMarker.placed;
             m_questMods = welcome.questMods;
             m_mode = welcome.mode;
             LOG_INFO("The host's settings: %s", Describe(m_mode).c_str());
@@ -1262,6 +1330,7 @@ namespace coop
                 return;
             LOG_INFO("%s left", it->second.name.c_str());
             m_looks.erase(it->first);
+            ForgetMarker(it->first);
             m_healSeen.erase(it->first);
             HeardAnim(it->first, "");
             HeardPartyPerks(it->first, 0);
@@ -1570,6 +1639,18 @@ namespace coop
             if (Decode(r, m) && m.player != m_myId)
                 HeardPartyPerks(m.player, m.perks);
         }
+        else if (type == MsgType::TradeGive)
+        {
+            net::TradeGive m;
+            if (Decode(r, m) && m.to == m_myId && m.from != m_myId)
+            {
+                if (m_tradeGifts.size() < kMaxQueuedTradeGifts)
+                    m_tradeGifts.push_back({m.from, m.returned, std::move(m.items)});
+                else
+                    LOG_ERROR("Trade: too many gifts waiting; %s's %zu kinds of items dropped",
+                        NameOf(m.from).c_str(), m.items.size());
+            }
+        }
         else if (type == MsgType::NpcPose)
         {
             net::NpcPose p;
@@ -1625,6 +1706,12 @@ namespace coop
                     m_npcSeats.clear();
             }
         }
+        else if (type == MsgType::Difficulty)
+        {
+            net::Difficulty m;
+            if (m_role == Role::Friend && Decode(r, m))
+                m_hostDifficulty = m.level;
+        }
         else if (type == MsgType::GlobalStates)
         {
             net::GlobalStates m;
@@ -1642,6 +1729,20 @@ namespace coop
             net::ItemGrab g;
             if (Decode(r, g) && g.player != m_myId && m_grabsByOthers.size() < 32)
                 m_grabsByOthers.push_back(g.ref);
+        }
+        else if (type == MsgType::MarkerShare)
+        {
+            net::MapMarker m;
+            if (Decode(r, m) && m.player != m_myId && (m.player == kHostPlayerId || m_remotes.count(m.player)))
+                HeardMarker(m);
+        }
+        else if (type == MsgType::NoteShare)
+        {
+            net::SharedNotes m;
+            if (Decode(r, m) && m.player != m_myId)
+                for (uint32_t id : m.notes)
+                    if (m_notesKnown.insert(id).second && m_heardNotes.size() < 1024)
+                        m_heardNotes.push_back({id, m.player});
         }
         else if (type == MsgType::PlayerModAnims)
         {
@@ -2543,6 +2644,15 @@ namespace coop
             m_net->Send(peer, Encode(PlayerModAnims{id, paths}));
         for (const auto& [id, path] : m_anims)
             m_net->Send(peer, Encode(PlayerAnim{id, path}));
+        if (m_myMarker.placed)
+        {
+            net::MapMarker mine = m_myMarker;
+            mine.player = kHostPlayerId;
+            m_net->Send(peer, Encode(mine), true);
+        }
+        for (const auto& [id, marker] : m_markers)
+            if (id != player.id)
+                m_net->Send(peer, Encode(marker), true);
         m_lastPoseSent = 0;
         m_sentNpcs.clear();
         SendTalk(peer);
@@ -2726,6 +2836,7 @@ namespace coop
         {
             m_remotes.erase(id);
             m_looks.erase(id);
+            ForgetMarker(id);
             m_healChecked.erase(id);
             m_lastHealAt.erase(id);
             m_healSeen.erase(id);
@@ -3260,6 +3371,28 @@ namespace coop
         }
     }
 
+    void Coop::ShareMyNotes(const std::vector<uint32_t>& notes)
+    {
+        if (!InGame())
+            return;
+        SharedNotes msg{m_myId, {}};
+        for (uint32_t id : notes)
+            if (IsSharedRef(id) && m_notesKnown.insert(id).second)
+                msg.notes.push_back(id);
+        for (size_t at = 0; at < msg.notes.size(); at += kMaxNotesPerMessage)
+        {
+            SharedNotes part{m_myId, {}};
+            part.notes.assign(msg.notes.begin() + at,
+                msg.notes.begin() + (std::min)(msg.notes.size(), at + kMaxNotesPerMessage));
+            if (m_role == Role::Host)
+                SendToJoined(Encode(part), true);
+            else
+                m_net->Send(1, Encode(part), true);
+        }
+        if (!msg.notes.empty())
+            LOG_INFO("Notes: shared %zu of ours with the others", msg.notes.size());
+    }
+
     void Coop::SendNpcPose(const net::NpcPose& pose, bool last)
     {
         if (!InGame())
@@ -3328,6 +3461,12 @@ namespace coop
             SendToJoined(Encode(m), true);
     }
 
+    void Coop::SendDifficulty(uint8_t level)
+    {
+        if (InGame() && m_role == Role::Host)
+            SendToJoined(Encode(net::Difficulty{level}), true);
+    }
+
     void Coop::SendGlobals(const std::vector<std::pair<uint32_t, float>>& values)
     {
         if (!InGame() || m_role != Role::Host)
@@ -3356,6 +3495,73 @@ namespace coop
             SendToJoined(Encode(g), true);
         else
             m_net->Send(1, Encode(g), true);
+    }
+
+    void Coop::ShareMyMarker(const net::MapMarker& m)
+    {
+        net::MapMarker mine = m.placed ? m : net::MapMarker{};
+        mine.player = 0;
+        if (mine.SamePlace(m_myMarker))
+            return;
+        m_myMarker = mine;
+        m_myMarkerSent = !InGame();
+        LOG_INFO("Map: our custom marker %s", mine.placed ? "placed" : "removed");
+    }
+
+    void Coop::HeardMarker(const net::MapMarker& m)
+    {
+        auto it = m_markers.find(m.player);
+        if (!m.placed)
+        {
+            if (it == m_markers.end())
+                return;
+            m_markers.erase(it);
+        }
+        else if (it != m_markers.end())
+        {
+            if (it->second.SamePlace(m))
+                return;
+            it->second = m;
+        }
+        else if (m_markers.size() < kMaxFriends + 1)
+            m_markers[m.player] = m;
+        else
+            return;
+        ++m_markerChanges;
+        LOG_INFO("Map: %s's custom marker %s", NameOf(m.player).c_str(), m.placed ? "placed" : "removed");
+    }
+
+    void Coop::ForgetMarker(uint8_t player)
+    {
+        if (m_markers.erase(player))
+            ++m_markerChanges;
+    }
+
+    bool Coop::GiveItems(uint8_t to, const std::vector<ItemCount>& items)
+    {
+        if (!InGame() || to == m_myId || items.empty() ||
+            std::any_of(items.begin(), items.end(), [](const ItemCount& i) {
+                return !IsSharedRef(i.item) || IsMadeWhilePlaying(i.item) || i.count < 1 || i.count > kMaxItemCount; }))
+            return false;
+        PeerId peer = 1;
+        if (m_role == Role::Host)
+        {
+            auto it = std::find_if(m_players.begin(), m_players.end(),
+                [&](const auto& p) { return p.second.joined && p.second.id == to; });
+            if (it == m_players.end())
+                return false;
+            peer = it->first;
+        }
+        else if (!m_remotes.count(to))
+            return false;
+        for (size_t at = 0; at < items.size(); at += kMaxTradeKinds)
+        {
+            TradeGive part{m_myId, to, false, {}};
+            part.items.assign(items.begin() + at, items.begin() + (std::min)(items.size(), at + kMaxTradeKinds));
+            m_net->Send(peer, Encode(part), true);
+        }
+        LOG_INFO("Trade: gave %s %zu kinds of items", NameOf(to).c_str(), items.size());
+        return true;
     }
 
     void Coop::ContainerChangeDone(uint8_t playerId, uint32_t ref, uint32_t seq, const ItemCount& refund)

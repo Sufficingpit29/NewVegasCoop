@@ -27,8 +27,11 @@
 #include "dev/dump_game.h"
 #include "dev/reg_watch.h"
 #include "dev/second_copy.h"
+#include "game/notes.h"
+#include "game/markers.h"
 #include "game/path_avoid_fix.h"
 #include "game/havok_clip_fix.h"
+#include "game/trade.h"
 #include "coop/party_perks.h"
 #include "game/addresses.h"
 #include "game/far_cells.h"
@@ -79,6 +82,9 @@
     coop::Coop& g_coop = *new coop::Coop;
     Config g_config;
     game::StandIns g_standIns;
+    game::Notes g_notes;
+    game::SharedMarkers g_markers;
+    game::Trade g_trade;
     Speech g_speech;
     coop::SaveMode g_ourMode;
     VoiceOut g_voiceOut;
@@ -482,6 +488,95 @@ namespace
     constexpr int kJoinHowQuestion = 13;
     constexpr int kAddressQuestion = 14;
     bool g_askedWhoToJoin = false, g_askedHowToJoin = false, g_typingAddress = false;
+
+    int g_ourDifficulty = -1;
+    uint32_t g_difficultyJoins = 0, g_nextDifficultyLook = 0;
+    int g_sentDifficulty = -1;
+
+    void UpdateDifficulty(uint32_t now)
+    {
+        bool in = g_coop.InGame() && g_worldLoaded && !g_loadingSave;
+        if (g_coop.GetRole() == coop::Role::Friend && in)
+        {
+            int host = g_coop.HostDifficulty();
+            int mine = host >= 0 ? game::GameDifficulty() : -1;
+            if (host >= 0 && mine >= 0 && mine != host)
+            {
+                if (g_ourDifficulty < 0)
+                    g_ourDifficulty = mine;
+                game::SetGameDifficulty(host);
+                LOG_INFO("Difficulty: playing at the host's (%d; ours %d comes back after the session)", host, g_ourDifficulty);
+            }
+            return;
+        }
+        if (!in && g_ourDifficulty >= 0 && g_worldLoaded)
+        {
+            game::SetGameDifficulty(g_ourDifficulty);
+            LOG_INFO("Difficulty: ours (%d) back", g_ourDifficulty);
+            g_ourDifficulty = -1;
+        }
+        if (g_coop.GetRole() == coop::Role::Host && in && coop::IsDue(now, g_nextDifficultyLook))
+        {
+            g_nextDifficultyLook = now + 2000;
+            int level = game::GameDifficulty();
+            if (level >= 0 && (level != g_sentDifficulty || g_coop.Joins() != g_difficultyJoins))
+            {
+                g_coop.SendDifficulty(static_cast<uint8_t>(level));
+                g_sentDifficulty = level;
+                g_difficultyJoins = g_coop.Joins();
+            }
+        }
+    }
+
+    std::string SlotsFileOf(const std::string& saveFile)
+    {
+        std::string folder = SavesFolder(), name = coop::SaveNameOf(saveFile);
+        return folder.empty() || name.empty() ? "" : folder + name + ".nvcoop-companions";
+    }
+
+    void SaveFriendSlots(const std::string& saveFile)
+    {
+        std::string path = SlotsFileOf(saveFile);
+        if (path.empty())
+            return;
+        std::string text;
+        for (const auto& [name, slots] : g_dialogue.FriendSlots())
+            if ((slots.first || slots.second) && !name.empty() && name.find('\n') == std::string::npos)
+                text += std::to_string(slots.first) + " " + std::to_string(slots.second) + " " + name + "\n";
+        if (text.empty())
+        {
+            DeleteFileA(path.c_str());
+            return;
+        }
+        FILE* f = nullptr;
+        if (fopen_s(&f, path.c_str(), "wb") == 0 && f)
+        {
+            std::fwrite(text.data(), 1, text.size(), f);
+            std::fclose(f);
+        }
+    }
+
+    void LoadFriendSlots(const std::string& saveFile)
+    {
+        g_dialogue.FriendSlots().clear();
+        std::string path = SlotsFileOf(saveFile);
+        FILE* f = nullptr;
+        if (path.empty() || fopen_s(&f, path.c_str(), "rb") != 0 || !f)
+            return;
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), f))
+        {
+            std::string l = buf;
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r'))
+                l.pop_back();
+            int humanoid = 0, creature = 0, used = 0;
+            if (sscanf_s(l.c_str(), "%d %d %n", &humanoid, &creature, &used) == 2 && used > 0 &&
+                static_cast<size_t>(used) < l.size())
+                g_dialogue.FriendSlots()[l.substr(used)] = {humanoid ? 1 : 0, creature ? 1 : 0};
+        }
+        std::fclose(f);
+    }
+
     std::vector<JoinTarget> g_joinChoices;
     enum class JoinHow { SteamFriend, TypeAddress, LastAddress, LanCoop };
     constexpr const char* kLanCoopLabel = "LanCoop (NVCoop.ini's Address)";
@@ -1038,6 +1133,7 @@ namespace
         g_bodiesThinned.clear();
         g_extras.clear();
         g_reinforcements.Reset();
+        g_markers.Reset();
         static int s_loggedGrid = 0;
         if (int grid = game::LoadedGrid(); grid != s_loggedGrid)
         {
@@ -1292,6 +1388,13 @@ namespace
             if ((others & ~own & coop::kPartyPerks[i].bit) && g_partyPerkForms.perk[i])
                 greyed.push_back(g_partyPerkForms.perk[i]);
         game::SetPerksTakenByOthers(greyed);
+        static bool s_animalFriends = false;
+        if (host && !s_animalFriends && ((own | others) & coop::kAnimalFriend))
+        {
+            s_animalFriends = game::MakeAnimalsFriendly();
+            LOG_INFO("Party perks: Animal Friend in the party: animals are friendly to all of us%s",
+                s_animalFriends ? "" : " (couldn't set it)");
+        }
         struct Odds { uint32_t global; uint8_t bit; float perkValue; };
         const Odds odds[] = {{game::ids::kScroungerOdds, coop::kScrounger, game::ids::kScroungerValue},
             {game::ids::kFortuneFinderOdds, coop::kFortuneFinder, game::ids::kFortuneFinderValue},
@@ -2288,6 +2391,37 @@ namespace
             kPartNames[biggest], g_partClock.m_lastFrame[biggest], menus);
     }
 
+    std::string g_stateForMods;
+    uint32_t g_nextStateForMods = 0;
+    void UpdateStateForMods(uint32_t now)
+    {
+        if (!g_worldLoaded)
+        {
+            g_stateForMods.clear();
+            return;
+        }
+        if (!g_stateForMods.empty() && !coop::IsDue(now, g_nextStateForMods))
+            return;
+        g_nextStateForMods = now + 1000;
+        coop::Role role = g_coop.GetRole();
+        int roleValue = role == coop::Role::Host ? 1 : role == coop::Role::Friend ? 2 : 0;
+        std::vector<TESObjectREFR*> players;
+        std::string state = std::to_string(roleValue);
+        if (role == coop::Role::Host)
+            for (uint32_t id : g_standIns.RefIds())
+                if (TESObjectREFR* who = game::LookupRef(id); who && game::IsEnabled(who) && game::Is3DLoaded(who))
+                {
+                    players.push_back(who);
+                    state += " " + std::to_string(id);
+                }
+        if (state == g_stateForMods)
+            return;
+        g_stateForMods = state;
+        game::SetCoopStateForMods(roleValue, players);
+        LOG_INFO("Mods: co-op state for other mods: role %d, %zu other players' characters near us", roleValue,
+            players.size());
+    }
+
     void EveryFrame()
     {
         WatchHitches();
@@ -2312,6 +2446,12 @@ namespace
         if (g_worldLoaded && !g_loadingSave && !game::InLoadingScreen() && g_coop.GetRole() == coop::Role::Host &&
             g_coop.InGame())
             game::StepFarInteriors();
+        if (g_worldLoaded && !g_loadingSave)
+            g_notes.Update(g_coop, GetTickCount());
+        if (g_worldLoaded && !g_loadingSave)
+            g_markers.Update(g_coop, GetTickCount());
+        if (g_worldLoaded && !g_loadingSave)
+            g_trade.Update(g_coop, g_standIns, GetTickCount());
         dev::EveryFrame();
         LARGE_INTEGER start, end;
         QueryPerformanceCounter(&start);
@@ -2858,7 +2998,9 @@ namespace
             if (g_dialogue.LastFriendLine(player, at) && now - at < 1000)
                 g_companions.FriendLineRan(player, at);
         }
+        g_dialogue.SetCompanionsPerPlayer(g_config.companionsPerPlayer);
         g_companions.Update(g_coop, g_standIns, now);
+        UpdateStateForMods(now);
         g_partClock.Done(kPartCompanions);
         if (game::TakeScriptKill())
             g_coop.KilledByScript();
@@ -2916,6 +3058,7 @@ namespace
         if (g_coop.GetRole() == coop::Role::Friend)
             AskAboutCompanion(now);
         g_sleepWait.Update(now);
+        UpdateDifficulty(now);
         if (g_coop.GetRole() == coop::Role::Friend)
             FollowHostSaves(now);
         else if (g_coop.GetRole() == coop::Role::Host)
@@ -3034,6 +3177,7 @@ namespace
             {
                 std::string file = MessageText(msg);
                 LOG_INFO("Loading a save: %s", file.c_str());
+                LoadFriendSlots(file);
                 g_coop.SetCurrentSave(coop::SaveNameOf(file));
                 if (g_coop.GetRole() == coop::Role::Host && g_coop.InGame())
                     g_coop.ShareSave(file, true);
@@ -3079,6 +3223,8 @@ namespace
             std::string file = MessageText(msg);
             g_npcs.ReleaseTalkHolds();
             LOG_INFO("Saved: %s", file.c_str());
+            if (g_coop.GetRole() == coop::Role::Host)
+                SaveFriendSlots(file);
             g_coop.SetCurrentSave(coop::SaveNameOf(file));
             if (g_coop.GetRole() == coop::Role::Host && g_coop.InGame())
                 g_coop.ShareSave(file, false);

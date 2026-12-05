@@ -1262,6 +1262,17 @@ namespace game
         g_scripts->CallFunctionAlt(s_script, ref, 7, bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6));
     }
 
+    bool MakeAnimalsFriendly()
+    {
+        static Script* s_script = nullptr;
+        if (!s_script)
+            s_script = Compile("animal friends", "Begin Function {}\n  SetAlly AnimalFriendFaction PlayerFaction 1 1\nEnd\n");
+        if (!g_compiled || !s_script || !Player())
+            return false;
+        g_scripts->CallFunctionAlt(s_script, Player(), 0);
+        return true;
+    }
+
     bool HasInventoryChanges(TESObjectREFR* ref)
     {
         return ref && ref->extraDataList.GetByType(0x15) != nullptr;
@@ -3875,6 +3886,22 @@ namespace game
         if (actor)
             SetEnabled(actor, false);
     }
+
+    int GameDifficulty()
+    {
+        NVSEArrayVarInterface::Element result;
+        if (!g_getDifficulty || !Player() || !g_scripts->CallFunction(g_getDifficulty, Player(), nullptr, &result, 0))
+            return -1;
+        int level = static_cast<int>(result.GetNumber());
+        return level >= 0 && level <= 4 ? level : -1;
+    }
+
+    void SetGameDifficulty(int level)
+    {
+        if (g_setDifficulty && Player() && level >= 0 && level <= 4)
+            g_scripts->CallFunctionAlt(g_setDifficulty, Player(), 1, static_cast<uint32_t>(level));
+    }
+
     void CloseMenu()
     {
         if (g_closeMenu && Player())
@@ -4396,12 +4423,44 @@ namespace game
         return ref && (ref->flags & 0x20) != 0;
     }
 
+    bool FollowerSlots(int& humanoid, int& creature)
+    {
+        NVSEArrayVarInterface::Element result;
+        if (!g_followerSlotsGet || !Player() || !g_scripts->CallFunction(g_followerSlotsGet, Player(), nullptr, &result, 0))
+            return false;
+        int both = static_cast<int>(result.GetNumber());
+        humanoid = both >= 2 ? 1 : 0;
+        creature = both & 1;
+        return true;
+    }
+
+    void SetFollowerSlots(int humanoid, int creature)
+    {
+        if (g_followerSlotsSet && Player())
+            g_scripts->CallFunctionAlt(g_followerSlotsSet, Player(), 2, FloatArg(static_cast<float>(humanoid)),
+                FloatArg(static_cast<float>(creature)));
+    }
+
+    void SetCoopStateForMods(int role, const std::vector<TESObjectREFR*>& players)
+    {
+        TESObjectREFR* player = Player();
+        if (!player || !g_auxRole || !g_auxPlayersClear || !g_auxPlayersAdd)
+            return;
+        g_scripts->CallFunctionAlt(g_auxRole, player, 1, FloatArg(static_cast<float>(role)));
+        g_scripts->CallFunctionAlt(g_auxPlayersClear, player, 0);
+        for (TESObjectREFR* who : players)
+            if (who)
+                g_scripts->CallFunctionAlt(g_auxPlayersAdd, player, 1, who);
+    }
+
     bool IsWaiting(TESObjectREFR* ref) { return ref && Number(g_isWaiting, ref) != 0; }
 
     void SetWaiting(TESObjectREFR* ref, bool waiting)
     {
         if (g_setWaiting && ref)
             g_scripts->CallFunctionAlt(g_setWaiting, ref, 1, static_cast<uint32_t>(waiting ? 1 : 0));
+        if (waiting && g_waitLeaveDay && ref)
+            g_scripts->CallFunctionAlt(g_waitLeaveDay, ref, 0);
     }
 
     TESForm* FollowPackage(TESObjectREFR* target)

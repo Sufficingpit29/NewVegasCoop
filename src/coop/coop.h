@@ -128,6 +128,15 @@ namespace coop
         bool Downed() const { return IsDowned(health, maxHealth); }
     };
 
+    struct HeardNote { uint32_t note; uint8_t from; };
+    struct TradeGift
+    {
+        uint8_t from = 0;
+        bool returned = false;
+        std::vector<net::ItemCount> items;
+    };
+    constexpr size_t kMaxQueuedTradeGifts = 256;
+
     struct RemoteNpc
     {
         Smoother motion;
@@ -269,9 +278,15 @@ namespace coop
         HostBodies m_hostBodies;
         std::vector<uint32_t> m_sharedBoxes;
         FriendBodies m_friendBodies;
+        std::set<uint32_t> m_notesKnown;
+        std::vector<HeardNote> m_heardNotes;
+        std::vector<TradeGift> m_tradeGifts;
+        bool m_myMarkerSent = true;
+        std::map<uint8_t, net::MapMarker> m_markers;
         std::vector<uint32_t> m_grabsByOthers;
         std::vector<net::RefVars> m_refVars;
         std::vector<net::GlobalStates> m_globals;
+        int m_hostDifficulty = -1;
         std::map<uint32_t, net::NpcSeat> m_npcSeats;
         std::vector<net::RefOwner> m_refOwners;
         std::vector<net::WorldCommand> m_worldCommands;
@@ -531,10 +546,18 @@ namespace coop
             if (m_role == Role::Friend && InGame() && hostRef && count > 0)
                 SendContainerChanges({net::ContainerChange{hostRef, 0, net::ItemCount{item, -count}}});
         }
+        using HeardNote = coop::HeardNote;
+        void ShareMyNotes(const std::vector<uint32_t>& notes);
+        std::vector<HeardNote> TakeHeardNotes() { return std::move(m_heardNotes); }
+        bool GiveItems(uint8_t to, const std::vector<net::ItemCount>& items);
+        std::vector<TradeGift> TakeTradeGifts() { return std::move(m_tradeGifts); }
+        void ShareMyMarker(const net::MapMarker& m);
         void SendItemGrab(uint32_t hostRef);
         std::vector<uint32_t> TakeGrabsByOthers() { return std::move(m_grabsByOthers); }
         std::vector<net::RefVars> TakeRefVars() { return std::move(m_refVars); }
         std::vector<net::GlobalStates> TakeGlobals() { return std::move(m_globals); }
+        int HostDifficulty() const { return m_hostDifficulty; }
+        void SendDifficulty(uint8_t level);
         void SendNpcSeat(const net::NpcSeat& m);
         void SendRefOwner(uint32_t ref, uint32_t owner);
         void SendWorldCommand(const net::WorldCommand& m);
@@ -557,6 +580,9 @@ namespace coop
         void SendNpcLimbs(const net::NpcLimbs& l) const;
         std::vector<net::NpcLimbs> TakeLimbReports() { return std::move(m_limbReports); }
         std::vector<net::NpcPose> TakeNpcPoses() { return std::move(m_npcPoses); }
+        const net::MapMarker& MyMarker() const { return m_myMarker; }
+        const std::map<uint8_t, net::MapMarker>& Markers() const { return m_markers; }
+        uint32_t MarkerChanges() const { return m_markerChanges; }
         std::vector<net::ItemCount> TakeItemRefunds() { return std::move(m_refunds); }
         void SetWorldItems(const std::vector<net::ItemState>& items);
         std::vector<ItemTakeFrom> TakeItemTakes() { return std::move(m_itemTakes); }
@@ -732,6 +758,10 @@ namespace coop
         uint32_t m_looksChanges = 0;
         std::string m_myAnim;
         uint8_t m_myPartyPerks = 0;
+        net::MapMarker m_myMarker;
+        uint32_t m_markerChanges = 0;
+        void HeardMarker(const net::MapMarker& m);
+        void ForgetMarker(uint8_t player);
         std::vector<std::string> m_myModAnims;
         int32_t m_myXp = 0;
         uint32_t m_joins = 0;

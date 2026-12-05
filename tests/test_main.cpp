@@ -2830,6 +2830,192 @@ TEST(rounds_given_with_harmless_guns_are_taken_back_but_not_its_own)
     CHECK(many.size() == coop::GivenRounds::kMaxKinds && many[0].second == INT32_MAX);
 }
 
+TEST(notes_are_shared_both_ways_once)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK((RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; })));
+    CHECK(b.Join("127.0.0.1", kTestPort, "B"));
+    CHECK((RunUntil({&host, &a, &b}, [&] { return b.GetFriendState() == coop::FriendState::Joined; })));
+    a.ShareMyNotes({0x0011E111, 0x0011E112});
+    std::vector<coop::Coop::HeardNote> atHost, atB, atA;
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        for (auto& n : host.TakeHeardNotes()) atHost.push_back(n);
+        for (auto& n : b.TakeHeardNotes()) atB.push_back(n);
+        return atHost.size() >= 2 && atB.size() >= 2; })));
+    CHECK((atHost.size() == 2 && atHost[0].note == 0x0011E111 && atB.size() == 2));
+    host.ShareMyNotes({0x0011E111, 0x0011E112, 0x0011E113});
+    atB.clear();
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        for (auto& n : a.TakeHeardNotes()) atA.push_back(n);
+        for (auto& n : b.TakeHeardNotes()) atB.push_back(n);
+        return !atA.empty() && !atB.empty(); })));
+    CHECK((atA.size() == 1 && atA[0].note == 0x0011E113 && atB.size() == 1 && atB[0].note == 0x0011E113));
+    a.ShareMyNotes({0x0011E111, 0x0011E112, 0x0011E113});
+    atHost.clear();
+    RunUntil({&host, &a, &b}, [&] { for (auto& n : host.TakeHeardNotes()) atHost.push_back(n); return !atHost.empty(); }, 500);
+    CHECK(atHost.empty());
+    net::SharedNotes m{3, {}};
+    for (uint32_t i = 0; i < net::kMaxNotesPerMessage; ++i)
+        m.notes.push_back(0x00100000 + i);
+    net::Bytes data = net::Encode(m);
+    net::Reader r(data);
+    uint8_t type = 0;
+    net::SharedNotes back;
+    CHECK((r.U8(type) && type == static_cast<uint8_t>(net::MsgType::NoteShare) && net::Decode(r, back) &&
+        back.player == 3 && back.notes == m.notes));
+    host.Stop();
+    a.Stop();
+    b.Stop();
+}
+
+TEST(custom_map_markers_reach_everyone_follow_moves_and_go_when_removed_or_left)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK((RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; })));
+    CHECK(b.Join("127.0.0.1", kTestPort, "B"));
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        return b.GetFriendState() == coop::FriendState::Joined && a.Remotes().size() == 2 && b.Remotes().size() == 2; })));
+    uint8_t aId = a.MyPlayerId(), bId = b.MyPlayerId();
+    CHECK((aId != bId && aId != coop::kHostPlayerId && bId != coop::kHostPlayerId));
+    auto at = [](const coop::Coop& c, uint8_t id, const net::MapMarker& want) {
+        auto it = c.Markers().find(id);
+        return it != c.Markers().end() && it->second.SamePlace(want) && it->second.player == id;
+    };
+    const net::MapMarker goodsprings{9, true, 0x000DA726, -70000.5f, 1200.f, 8000.25f};
+    a.ShareMyMarker(goodsprings);
+    CHECK((RunUntil({&host, &a, &b}, [&] { return at(host, aId, goodsprings) && at(b, aId, goodsprings); })));
+    CHECK((a.Markers().empty() && a.MyMarker().SamePlace(goodsprings) && host.Markers().size() == 1));
+    const net::MapMarker inside{0, true, 0x00104C1C, 10.f, -20.f, 30.f};
+    host.ShareMyMarker(inside);
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        return at(a, coop::kHostPlayerId, inside) && at(b, coop::kHostPlayerId, inside); })));
+    const net::MapMarker moved{aId, true, 0x000DA726, -60000.f, 1300.f, 7000.f};
+    uint32_t changes = b.MarkerChanges();
+    a.ShareMyMarker(moved);
+    a.ShareMyMarker(moved);
+    CHECK((RunUntil({&host, &a, &b}, [&] { return at(host, aId, moved) && at(b, aId, moved); })));
+    RunUntil({&host, &a, &b}, [&] { return false; }, 300);
+    CHECK(b.MarkerChanges() == changes + 1);
+    coop::Coop c;
+    CHECK(c.Join("127.0.0.1", kTestPort, "C"));
+    CHECK((RunUntil({&host, &a, &b, &c}, [&] {
+        return c.GetFriendState() == coop::FriendState::Joined && at(c, aId, moved) &&
+            at(c, coop::kHostPlayerId, inside); })));
+    CHECK(c.Markers().size() == 2);
+    a.ShareMyMarker(net::MapMarker{});
+    CHECK((RunUntil({&host, &a, &b, &c}, [&] {
+        return !host.Markers().count(aId) && !b.Markers().count(aId) && !c.Markers().count(aId); })));
+    CHECK((b.Markers().size() == 1 && at(b, coop::kHostPlayerId, inside)));
+    b.ShareMyMarker(goodsprings);
+    CHECK((RunUntil({&host, &a, &b, &c}, [&] { return at(a, bId, goodsprings) && at(c, bId, goodsprings); })));
+    b.Stop();
+    CHECK((RunUntil({&host, &a, &c}, [&] {
+        return !host.Markers().count(bId) && !a.Markers().count(bId) && !c.Markers().count(bId); })));
+    net::Bytes data = net::Encode(goodsprings);
+    net::Reader r(data);
+    uint8_t type = 0;
+    net::MapMarker back;
+    CHECK((r.U8(type) && type == static_cast<uint8_t>(net::MsgType::MarkerShare) && net::Decode(r, back) &&
+        back.player == 9 && back.SamePlace(goodsprings)));
+    net::Bytes gone = net::Encode(net::MapMarker{3, false, 0x1234, 1, 2, 3});
+    net::Reader r2(gone);
+    CHECK((gone.size() == 3 && r2.U8(type) && net::Decode(r2, back) && back.player == 3 && !back.placed &&
+        back.space == 0));
+    auto refused = [](const net::MapMarker& m) {
+        net::Bytes d = net::Encode(m);
+        net::Reader rr(d);
+        uint8_t ty = 0;
+        net::MapMarker out;
+        return rr.U8(ty) && !net::Decode(rr, out);
+    };
+    CHECK(refused(net::MapMarker{1, true, 0, 1, 2, 3}));
+    CHECK(refused(net::MapMarker{1, true, 0xFF000801, 1, 2, 3}));
+    CHECK(refused(net::MapMarker{1, true, 0x000DA726, std::nanf(""), 2, 3}));
+    CHECK(refused(net::MapMarker{1, true, 0x000DA726, 1, 2e9f, 3}));
+    net::Bytes odd = net::Encode(goodsprings);
+    odd[2] = 2;
+    net::Reader r3(odd);
+    CHECK((r3.U8(type) && !net::Decode(r3, back)));
+    host.Stop();
+    a.Stop();
+    c.Stop();
+}
+
+TEST(trade_gifts_reach_the_other_player_both_ways_and_come_back_when_they_left)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK((RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; })));
+    CHECK(b.Join("127.0.0.1", kTestPort, "B"));
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        return b.GetFriendState() == coop::FriendState::Joined && a.Remotes().size() == 2 && b.Remotes().size() == 2; })));
+    auto idOf = [&](const char* name) {
+        for (const auto& [id, remote] : host.Remotes())
+            if (remote.name == name)
+                return static_cast<int>(id);
+        return -1;
+    };
+    int aId = idOf("A"), bId = idOf("B");
+    CHECK((aId > 0 && bId > 0 && aId != bId));
+    const std::vector<ItemCount> stims{{0x15169, 3}};
+    const std::vector<ItemCount> gun{{0xE3778, 1, 75, 2}, {0x96BDF, 40}};
+    std::vector<coop::TradeGift> atHost, atA, atB;
+    auto take = [&] {
+        for (auto& g : host.TakeTradeGifts()) atHost.push_back(std::move(g));
+        for (auto& g : a.TakeTradeGifts()) atA.push_back(std::move(g));
+        for (auto& g : b.TakeTradeGifts()) atB.push_back(std::move(g));
+    };
+    CHECK(a.GiveItems(static_cast<uint8_t>(bId), stims));
+    CHECK((RunUntil({&host, &a, &b}, [&] { take(); return !atB.empty(); })));
+    CHECK((atB.size() == 1 && atB[0].from == aId && !atB[0].returned && atB[0].items == stims && atHost.empty() &&
+        atA.empty()));
+    CHECK(host.GiveItems(static_cast<uint8_t>(aId), gun));
+    CHECK(b.GiveItems(coop::kHostPlayerId, stims));
+    CHECK((RunUntil({&host, &a, &b}, [&] { take(); return !atA.empty() && !atHost.empty(); })));
+    CHECK((atA.size() == 1 && atA[0].from == coop::kHostPlayerId && atA[0].items == gun));
+    CHECK((atHost.size() == 1 && atHost[0].from == bId && atHost[0].items == stims && atB.size() == 1));
+    CHECK(!a.GiveItems(9, stims));
+    CHECK(!host.GiveItems(9, stims));
+    CHECK(!b.GiveItems(static_cast<uint8_t>(bId), stims));
+    CHECK(!a.GiveItems(static_cast<uint8_t>(bId), {}));
+    CHECK(!a.GiveItems(static_cast<uint8_t>(bId), {{0xFF000801, 1}}));
+    b.Stop();
+    CHECK((RunUntil({&host}, [&] { return host.Remotes().size() == 1; })));
+    CHECK(a.GiveItems(static_cast<uint8_t>(bId), gun));
+    atA.clear();
+    CHECK((RunUntil({&host, &a}, [&] { take(); return !atA.empty(); })));
+    CHECK((atA.size() == 1 && atA[0].from == bId && atA[0].returned && atA[0].items == gun && atHost.size() == 1));
+    net::TradeGive m{2, 0, true, {}};
+    for (uint32_t i = 0; i < net::kMaxTradeKinds; ++i)
+        m.items.push_back({0x00100000 + i, static_cast<int32_t>(i + 1), static_cast<uint8_t>(i % 101), 0});
+    net::Bytes data = net::Encode(m);
+    net::Reader r(data);
+    uint8_t type = 0;
+    net::TradeGive back;
+    CHECK((r.U8(type) && type == static_cast<uint8_t>(net::MsgType::TradeGive) && net::Decode(r, back) &&
+        back.from == 2 && back.to == 0 && back.returned && back.items == m.items));
+    auto refused = [](const net::TradeGive& t) {
+        net::Bytes d = net::Encode(t);
+        net::Reader rr(d);
+        uint8_t ty = 0;
+        net::TradeGive out;
+        return rr.U8(ty) && !net::Decode(rr, out);
+    };
+    CHECK(refused(net::TradeGive{1, 2, false, {}}));
+    CHECK(refused(net::TradeGive{1, 2, false, {{0xFF000801, 1}}}));
+    net::Bytes tooMany = net::Encode(m);
+    tooMany[4] = static_cast<uint8_t>(net::kMaxTradeKinds + 1);
+    net::Reader r2(tooMany);
+    CHECK((r2.U8(type) && !net::Decode(r2, back)));
+    host.Stop();
+    a.Stop();
+}
+
 TEST(container_changes_reach_the_host_and_contents_reach_the_friend)
 {
     coop::Coop host, buddy;
@@ -7220,7 +7406,7 @@ TEST(party_perks_reach_everyone_and_leave_with_their_player)
     Reader r(b);
     CHECK(r.Type(t) && t == MsgType::PartyPerks && Decode(r, m) && m.player == 2 &&
         m.perks == (coop::kScrounger | coop::kCertifiedTech));
-    Bytes bad = Encode(net::PartyPerks{2, 0x10});
+    Bytes bad = Encode(net::PartyPerks{2, 0x20});
     Reader rb(bad);
     CHECK(rb.Type(t) && !Decode(rb, m));
 

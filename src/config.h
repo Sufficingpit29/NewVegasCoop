@@ -52,6 +52,7 @@ struct Config
     int feedSeconds = 8;
     bool coopBalanced = false;
     bool friendlyFire = false;
+    bool companionsPerPlayer = false;
     int travelMode = 0;
     int travelKey = 36;
     int travelSeconds = 20;
@@ -84,6 +85,8 @@ struct Config
     bool farCells = true;
     bool labChannel = false;
     bool faceTone = true;
+    bool showFriendsMarkers = true;
+    bool sharedKarma = false;
     net::FakeLag fakeLag;
     bool lanCoop = false;
     bool ipHosting = false;

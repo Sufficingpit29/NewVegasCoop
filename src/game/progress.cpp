@@ -1,6 +1,8 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/progress.h"
+#include "config.h"
+extern Config g_config;
 
 #include "coop/clock.h"
 #include "game/game.h"
@@ -46,12 +48,13 @@ namespace game
 
         for (const net::Progress& p : coop.TakeProgress())
         {
-            m_watcher.Expect(p.xp, p.karma);
+            int32_t karma = g_config.sharedKarma ? p.karma : 0;
+            m_watcher.Expect(p.xp, karma);
             GiveXp(p.xp);
-            GiveKarma(p.karma);
+            GiveKarma(karma);
             m_gotXp += p.xp;
-            LOG_DEBUG("Progress: %s gained %d XP and %d karma; so do we", coop.NameOf(p.playerId).c_str(), p.xp,
-                p.karma);
+            LOG_DEBUG("Progress: %s gained %d XP and %d karma; %s", coop.NameOf(p.playerId).c_str(), p.xp, p.karma,
+                karma == p.karma ? "so do we" : "the XP is ours too (karma is theirs)");
         }
         int32_t hostXp = 0;
         if (!host && coop::IsDue(now, m_quietUntil) && coop.TakeHostXp(hostXp))
